@@ -12,7 +12,7 @@
 </p>
 
 <p align="center"><a href="#features"><b>Features</b></a> &nbsp;·&nbsp; <a href="#install"><b>Install</b></a> &nbsp;·&nbsp; <a href="#start"><b>Get started</b></a> &nbsp;·&nbsp; <a href="#faq"><b>Troubleshooting</b></a></p>
-<p align="center"><b>English</b> &nbsp;|&nbsp; <a href="README_ko.md">한국어</a></p>
+<p align="center"><b>English</b> &nbsp;|&nbsp; <a href="README_ko.md">한국어</a> &nbsp;|&nbsp; <a href="README_ja.md">日本語</a> &nbsp;|&nbsp; <a href="README_zh.md">简体中文</a></p>
 
 <p align="center">
   <img src="docs/images/character.gif" alt="Liquid pouring over a character while its color and texture change" width="620"><br>

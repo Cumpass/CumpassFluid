@@ -12,7 +12,7 @@
 </p>
 
 <p align="center"><a href="#features"><b>기능</b></a> &nbsp;·&nbsp; <a href="#install"><b>설치</b></a> &nbsp;·&nbsp; <a href="#start"><b>사용법</b></a> &nbsp;·&nbsp; <a href="#faq"><b>문제 해결</b></a></p>
-<p align="center"><a href="README.md">English</a> &nbsp;|&nbsp; <b>한국어</b></p>
+<p align="center"><a href="README.md">English</a> &nbsp;|&nbsp; <b>한국어</b> &nbsp;|&nbsp; <a href="README_ja.md">日本語</a> &nbsp;|&nbsp; <a href="README_zh.md">简体中文</a></p>
 
 <p align="center">
   <img src="docs/images/character.gif" alt="캐릭터 위로 흐르는 액체의 색과 질감이 바뀌는 장면" width="620"><br>

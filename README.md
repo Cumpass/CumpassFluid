@@ -61,7 +61,7 @@ so a different pose or object position changes how it pools and flows.
 
 <table>
   <tr>
-    <td width="58%"><img src="docs/images/rope.gif" alt="A rope swinging and catching on an object"></td>
+    <td width="58%"><img src="docs/images/rope.gif" alt="A rope swinging and catching on a character"></td>
     <td>Hangs from one fixed end. Move that end and the rest swings after it, catching on objects in the way.<br><br>Length, width, stretch, stiffness and friction are adjustable.<br><br><sub>Ropes don't collide with other ropes or with fluid.</sub></td>
   </tr>
 </table>

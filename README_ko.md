@@ -60,7 +60,7 @@
 
 <table>
   <tr>
-    <td width="58%"><img src="docs/images/rope.gif" alt="흔들리다가 물체에 걸리는 로프"></td>
+    <td width="58%"><img src="docs/images/rope.gif" alt="흔들리다가 캐릭터에 걸리는 로프"></td>
     <td>한쪽 끝이 고정된 채 매달립니다. 고정된 끝을 움직이면 흔들리며 따라오고, 물체에 닿으면 걸립니다.<br><br>길이, 굵기, 늘어나는 정도, 뻣뻣함, 마찰을 조절할 수 있습니다.<br><br><sub>로프끼리, 또는 로프와 액체는 서로 부딪히지 않습니다.</sub></td>
   </tr>
 </table>

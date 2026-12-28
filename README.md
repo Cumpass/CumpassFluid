@@ -180,8 +180,7 @@ Other graphics plugins may change the color or brightness of the liquid.
 
 </details>
 
-**Found a bug?** [Open an issue](../../issues) and say what you did and what happened. Attach `BepInEx\LogOutput.log` if you can,
-and please keep screenshots safe for work.
+**Found a bug?** [Open an issue](../../issues) and say what you did and what happened. Attach `BepInEx\LogOutput.log` if you can.
 
 ## Building from source
 

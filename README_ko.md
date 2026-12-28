@@ -177,7 +177,7 @@ Global Settings에서 **Collision**을 바꾸세요.
 
 </details>
 
-**버그를 찾았다면** [이슈](../../issues)에 무엇을 했고 어떤 일이 생겼는지 적어 주세요. 가능하면 `BepInEx\LogOutput.log`도 첨부해 주시고, 스크린샷에는 성인용 장면이 나오지 않게 해 주세요.
+**버그를 찾았다면** [이슈](../../issues)에 무엇을 했고 어떤 일이 생겼는지 적어 주세요. 가능하면 `BepInEx\LogOutput.log`도 첨부해 주세요.
 
 ## 직접 빌드하기
 

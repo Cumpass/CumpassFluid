@@ -23,7 +23,7 @@ namespace CumpassFluid
     public class CumpassFluidPlugin : BaseUnityPlugin
     {
         public const string GUID = "cumpass.fluid";
-        public const string Version = "0.33.0";
+        public const string Version = "0.33.1";
 
         private class Preset
         {

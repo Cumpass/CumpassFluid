@@ -170,9 +170,13 @@ groupshared uint gNear;
 void Cell(int k, int3 c) {
     int m = _M[k*4+3]; if (m <= 0) { _V[k] = 0; return; } float rho = m/FIX;
     float3 v = float3(_M[k*4],_M[k*4+1],_M[k*4+2])/m; v.y -= 9.81*_Dt; float stick = _Stick, drag = _Drag; if (_Mixed) { stick = (float)_S[k*2]/m; drag = (float)_S[k*2+1]/m; } if (v.y < 0) v.y /= 1+9.81*_Dt*drag; float3 x = _Origin+((float3)c+.0)*_Dx;
-    Solid(v, x.y-_Floor, float3(0,1,0), stick, rho); uint holes = gNear&(uint)_Holes; for (uint left = gNear&~holes; left; left &= left-1) { float3 n, vel; float dist = Wall(_Shapes[firstbitlow(left)], holes, x, n, vel); if (dist < 0) { v -= vel; Solid(v, dist, n, stick, rho); v += vel; } }
-    if (_MeshOn) { uint t = _CoarseR[k]; if (t != 0xffffffff) { float3 n, vel; float dist = Meet(t&0xfffff, x, n, vel); if (dist < 0) { v -= vel; Solid(v, dist, n, stick, rho); v += vel; } } }
-    float s = length(v), top = .9*_Dx/_Dt; if (s > top) v *= top/s; _V[k] = float4(v, m/FIX);
+    float deep = x.y-_Floor, up = 1;
+    Solid(v, deep, float3(0,1,0), stick, rho); uint holes = gNear&(uint)_Holes; for (uint left = gNear&~holes; left; left &= left-1) { float3 n, vel; float dist = Wall(_Shapes[firstbitlow(left)], holes, x, n, vel); if (dist < 0) { v -= vel; Solid(v, dist, n, stick, rho); v += vel; if (dist < deep) { deep = dist; up = saturate(n.y); } } }
+    if (_MeshOn) { uint t = _CoarseR[k]; if (t != 0xffffffff) { float3 n, vel; float dist = Meet(t&0xfffff, x, n, vel); if (dist < 0) { v -= vel; Solid(v, dist, n, stick, rho); v += vel; if (dist < deep) { deep = dist; up = saturate(n.y); } } } }
+    // Where the solid is there can be no drops, so the density next to it comes out too low: a resting puddle sinks together, bursts up in blisters and falls back. The missing part is added here.
+    // Only below level, slow liquid: on slopes it would make ridges, and thin quick films would be drawn too faint.
+    if (deep < 0) { float d = min(-deep/_Dx, 1.3), f = d < .5 ? .5-.75*d+d*d*d/3 : (1.5-d)*(1.5-d)*(1.5-d)/6; float full = saturate(rho/(8*f)); rho += smoothstep(.998,.9995,up)*(1-smoothstep(.15,.5,length(v)))*8*(1-f)*full*full; }
+    float s = length(v), top = .9*_Dx/_Dt; if (s > top) v *= top/s; _V[k] = float4(v, rho);
 }
 
 // Once per frame each particle marks the blocks it can reach during that frame. Those get a place and are solved.

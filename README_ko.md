@@ -178,24 +178,6 @@ Global Settings에서 **Collision**을 바꾸세요.
 
 **버그를 찾았다면** [이슈](../../issues)에 무엇을 했고 어떤 일이 생겼는지 적어 주세요. 가능하면 `BepInEx\LogOutput.log`도 첨부해 주세요.
 
-## 직접 빌드하기
-
-.NET SDK를 설치한 뒤 Git Bash에서 실행하면 `out/CumpassFluid.dll`이 만들어집니다.
-
-```sh
-bash build.sh "D:/Games/Koikatsu"
-```
-
-게임 파일은 저장소에 들어 있지 않으며, 스크립트가 각자의 게임 폴더에서 읽습니다.
-
-| 폴더 | 내용 |
-| --- | --- |
-| `src` | 플러그인: 시뮬레이션, 스튜디오 연동, 창 |
-| `unity` | 셰이더와, Unity 5.6.2f1로 빌드한 번들 |
-| `items` | Fluid와 Hole 도형: Unity 프로젝트와 zipmod 내용물 |
-
-액체는 그래픽카드의 컴퓨트 셰이더에서 계산하는 입자 시뮬레이션(MLS-MPM)입니다.
-
 ## 라이선스
 
 [MIT](LICENSE). 코이카츠와 CharaStudio의 권리는 ILLUSION에 있으며, 이 플러그인은 비공식 팬 제작물입니다.

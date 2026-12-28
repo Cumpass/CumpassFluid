@@ -181,24 +181,6 @@ Other graphics plugins may change the color or brightness of the liquid.
 
 **Found a bug?** [Open an issue](../../issues) and say what you did and what happened. Attach `BepInEx\LogOutput.log` if you can.
 
-## Building from source
-
-With the .NET SDK installed, run this in Git Bash. It makes `out/CumpassFluid.dll`.
-
-```sh
-bash build.sh "D:/Games/Koikatsu"
-```
-
-No game files are included here, so the script reads them from your own game folder.
-
-| Folder | What's inside |
-| --- | --- |
-| `src` | The plugin: simulation, studio side and window |
-| `unity` | Shaders, and the bundle built from them with Unity 5.6.2f1 |
-| `items` | The Fluid and Hole shapes: Unity project and zipmod contents |
-
-The liquid is a particle simulation (MLS-MPM) that runs on the graphics card in compute shaders.
-
 ## License
 
 [MIT](LICENSE). Koikatsu and CharaStudio belong to ILLUSION. This is an unofficial fan-made plugin.

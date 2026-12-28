@@ -23,7 +23,7 @@ namespace CumpassFluid
     public class CumpassFluidPlugin : BaseUnityPlugin
     {
         public const string GUID = "cumpass.fluid";
-        public const string Version = "0.33.1";
+        public const string Version = "1.0.0";
 
         private class Preset
         {
@@ -81,7 +81,7 @@ namespace CumpassFluid
         private ToolbarToggle _button;   // in the toolbar on the left of the studio. KKAPI calls this way of adding it outdated, but it works with older versions too
         private const float Wide = 300;
         private float _high;   // of the screen, in the units of the window
-        private Rect _window = new Rect(40, 40, Wide, 100);
+        private Rect _window = new Rect(-999, 60, Wide, 100);   // -999: not placed yet
         private string _status = "";
 
         private Liquid.Tap T { get { return _liquid.Taps[_sel]; } }
@@ -679,6 +679,7 @@ namespace CumpassFluid
             Matrix4x4 before = GUI.matrix;
             GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1));
             _high = Screen.height / scale;
+            if (_window.x == -999) _window.x = Screen.width * 0.8f / scale - Wide;   // beside the Workspace: free of the lists of the add menu and of the middle, where a new fluid appears
             _window.x = Mathf.Clamp(_window.x, 60 - _window.width, Screen.width / scale - 60);
             _window.y = Mathf.Clamp(_window.y, 0, _high - 40);
             _window = GUILayout.Window(740118232, _window, Draw, "", GUILayout.Width(Wide));

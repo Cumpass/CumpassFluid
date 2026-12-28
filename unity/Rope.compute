@@ -1,0 +1,123 @@
+// A rope of points. Each point holds on to its neighbours, so it cannot come apart. Collides with the floor and with what MeshCatch has drawn.
+#pragma kernel Reset
+#pragma kernel Fit
+#pragma kernel Box
+#pragma kernel Near
+#pragma kernel Move
+#pragma kernel Turn
+#define MOST 256
+struct Pt { float3 x; float3 v; float ghost, calm; };   // ghost = seconds a point still passes through skins, after it was caught and pulled too hard
+struct Ring { float3 x; float r; float3 u; float len; };
+RWStructuredBuffer<Pt> _Pt; RWStructuredBuffer<int> _Box; RWStructuredBuffer<uint> _Cand; RWStructuredBuffer<Ring> _Ring;
+Texture2D<float4> _TA, _TB, _TC, _TA0, _TB0, _TC0; uint _Tris, _TriW;
+int _N, _Old, _Sub, _Iter, _MeshOn, _List, _Far, _ShapeCount, _Holes; float _Ds, _Radius, _Frame, _Floor, _Give, _Bend, _Inner, _Air, _Rub, _Max, _Snap, _BendFar, _Slow; float3 _Shift; float3 _At0, _At1, _Dir0, _Dir1;
+[numthreads(64,1,1)] void Reset(uint i:SV_DispatchThreadID) { if (i >= MOST) return; Pt p; p.x = _At1+_Dir1*_Ds*i; p.v = 0; p.ghost = 0; p.calm = 1; _Pt[i] = p; }
+groupshared float3 fX[MOST], fV[MOST];
+// The same rope with another number of points, or moved as a whole
+[numthreads(64,1,1)] void Fit(uint t:SV_GroupIndex) { uint i; for (i = t; i < MOST; i += 64) { fX[i] = _Pt[i].x; fV[i] = _Pt[i].v; } GroupMemoryBarrierWithGroupSync();
+  for (i = t; i < MOST; i += 64) { float at = min(i*(_Old-1.0)/(_N-1),_Old-1); int a = min((int)at,_Old-2); float f = at-a; Pt p; p.x = lerp(fX[a],fX[a+1],f)+_Shift; p.v = lerp(fV[a],fV[a+1],f); p.ghost = 0; p.calm = 1; _Pt[i] = p; } }
+// The CUMPASS shapes: world to shape and shape to world, three rows each, now and one picture ago. Sizes as in CumpassFluid.compute.
+struct Shape { float4 a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2; int kind; int3 pad; }; StructuredBuffer<Shape> _Shapes;
+void Face(float f, float3 g, float3 r0, float3 r1, float3 r2, inout float dist, inout float3 n) { float3 w = r0*g.x+r1*g.y+r2*g.z; float l = max(length(w),1e-6); if (f/l > dist) { dist = f/l; n = w/l; } }
+float Touch(Shape s, float3 x, float part, out float3 n, out float3 go) {
+  float4 r0 = lerp(s.b0,s.a0,part), r1 = lerp(s.b1,s.a1,part), r2 = lerp(s.b2,s.a2,part), h = float4(x,1); float3 p = float3(dot(r0,h),dot(r1,h),dot(r2,h)), q = clamp(p,-.05,.05); float l = max(length(p.xz),1e-6);
+  if (s.kind == 1) q = p*min(1,.05/max(length(p),1e-6)); else if (s.kind == 2 || s.kind == 5) q.xz = p.xz*min(1,.05/l); else if (s.kind == 4) { if (p.y < 0) { float m = max(length(p),1e-6); q = p*(clamp(m,.044,.05)/m); } else { q.xz = p.xz*(clamp(l,.044,.05)/l); q.y = 0; } } else if (s.kind == 3) { q.xz = p.xz*(clamp(l,.08,.10)/l); q.y = clamp(p.y,-.01,.01); }
+  float4 u = float4(q,1); float3 now = float3(dot(s.c0,u),dot(s.c1,u),dot(s.c2,u)), old = float3(dot(s.d0,u),dot(s.d1,u),dot(s.d2,u)); go = (now-old)/_Sub; n = x-lerp(old,now,part); float d = length(n); if (d > 1e-5) { n /= d; return d; }
+  d = -1e9; n = float3(0,1,0); float3 sg = float3(p.x < 0 ? -1 : 1, p.y < 0 ? -1 : 1, p.z < 0 ? -1 : 1);   // the middle of the rope is inside
+  if (s.kind == 0) { Face(abs(p.x)-.05,float3(sg.x,0,0),r0.xyz,r1.xyz,r2.xyz,d,n); Face(abs(p.y)-.05,float3(0,sg.y,0),r0.xyz,r1.xyz,r2.xyz,d,n); Face(abs(p.z)-.05,float3(0,0,sg.z),r0.xyz,r1.xyz,r2.xyz,d,n); }
+  else if (s.kind == 1) { float m = max(length(p),1e-6); Face(m-.05,p/m,r0.xyz,r1.xyz,r2.xyz,d,n); }
+  else if (s.kind == 4) { float m = max(length(p),1e-6); Face(abs(m-.047)-.003,p*((m < .047 ? -1 : 1)/m),r0.xyz,r1.xyz,r2.xyz,d,n); Face(p.y,float3(0,1,0),r0.xyz,r1.xyz,r2.xyz,d,n); }
+  else if (s.kind == 2 || s.kind == 5) { Face(l-.05,float3(p.x,0,p.z)/l,r0.xyz,r1.xyz,r2.xyz,d,n); Face(abs(p.y)-.05,float3(0,sg.y,0),r0.xyz,r1.xyz,r2.xyz,d,n); }
+  else { float side = l < .09 ? -1 : 1; Face(abs(l-.09)-.01,float3(p.x,0,p.z)*(side/l),r0.xyz,r1.xyz,r2.xyz,d,n); Face(abs(p.y)-.01,float3(0,sg.y,0),r0.xyz,r1.xyz,r2.xyz,d,n); }
+  return d; }
+float3 Out(Shape o, float3 p, float part) { float4 u = float4(p,1); return lerp(float3(dot(o.d0,u),dot(o.d1,u),dot(o.d2,u)),float3(dot(o.c0,u),dot(o.c1,u),dot(o.c2,u)),part); }
+// A cube or a ball as a hole. Such a one has no ends: any side of it is a wall where there is solid behind it, seen from the point of the solid that is nearest to the rope.
+void Hollow(Shape o, Shape s, float3 x, float part, inout float d, inout float3 n, inout float3 go) {
+  float3 wide = .05/float3(length(o.a0.xyz),length(o.a1.xyz),length(o.a2.xyz)); if (max(min(wide.x,wide.y),min(max(wide.x,wide.y),wide.z)) < _Radius*1.02) return;   // the middle one of the three
+  float4 r0 = lerp(o.b0,o.a0,part), r1 = lerp(o.b1,o.a1,part), r2 = lerp(o.b2,o.a2,part), h = float4(x,1); float3 p = float3(dot(r0,h),dot(r1,h),dot(r2,h)), tn, tg; bool ball = o.kind == 7;
+  if (ball ? length(p) >= .05 : any(abs(p) >= .05)) return;
+  h = float4(x-n*max(d,0),1); float3 c = float3(dot(r0,h),dot(r1,h),dot(r2,h)); if (!ball) c = clamp(c,-.05,.05);
+  float near = 1e9; float3 to = n;
+  for (int i = 0; i < (ball ? 1 : 3); i++) { float3 q = c, b; if (ball) { q *= .05/max(length(c),1e-6); b = q*1.01; } else { float3 on = float3(i == 0,i == 1,i == 2); q = lerp(c,p < 0 ? -.05 : .05,on); b = q*(1+on*.01); }
+    if (Touch(s,Out(o,b,part),part,tn,tg) > 1e-5) continue; float3 v = x-Out(o,q,part); float l = length(v); if (l < near && l > 1e-6) { near = l; to = v/l; } }
+  if (near > d) { d = near; n = to; go = (Out(o,p,1)-Out(o,p,0))/_Sub; } }
+// The same with holes. The rope is thick, so it meets the solid before it is in the hole: an end of the hole only counts as a wall where there is solid behind it.
+// A hole too narrow for the rope is none.
+float Wall(Shape s, float3 x, float part, out float3 n, out float3 go) {
+  float d = Touch(s,x,part,n,go);
+  if (d < _Radius) for (uint left = (uint)_Holes; left; left &= left-1) { Shape o = _Shapes[firstbitlow(left)]; if (o.kind != 5) { Hollow(o,s,x,part,d,n,go); continue; } if (.05/max(length(o.a0.xyz),length(o.a2.xyz)) < _Radius*1.02) continue;
+    float4 r0 = lerp(o.b0,o.a0,part), r1 = lerp(o.b1,o.a1,part), r2 = lerp(o.b2,o.a2,part), h = float4(x,1); float3 p = float3(dot(r0,h),dot(r1,h),dot(r2,h)), m = 0, tn, tg; float l = max(length(p.xz),1e-6), e = -1e9, sg = p.y < 0 ? -1 : 1;
+    Face(l-.05,float3(p.x,0,p.z)/l,r0.xyz,r1.xyz,r2.xyz,e,m); if (e >= 0) continue;
+    float4 u = float4(p.x,sg*.0505,p.z,1); if (Touch(s,lerp(float3(dot(o.d0,u),dot(o.d1,u),dot(o.d2,u)),float3(dot(o.c0,u),dot(o.c1,u),dot(o.c2,u)),part),part,tn,tg) < 0) Face(abs(p.y)-.05,float3(0,sg,0),r0.xyz,r1.xyz,r2.xyz,e,m);
+    if (e < 0 && -e > d) { d = -e; n = -m; u = float4(p,1); go = (float3(dot(o.c0,u),dot(o.c1,u),dot(o.c2,u))-float3(dot(o.d0,u),dot(o.d1,u),dot(o.d2,u)))/_Sub; } }
+  return d; }
+// The space the rope is in, in 1/1000 m, and empties the lists.
+groupshared int bLo0, bLo1, bLo2, bHi0, bHi1, bHi2;
+[numthreads(64,1,1)] void Box(uint t:SV_GroupIndex) {
+  if (t == 0) { bLo0 = bLo1 = bLo2 = 1000000; bHi0 = bHi1 = bHi2 = -1000000; } GroupMemoryBarrierWithGroupSync();
+  for (uint i = t; i < MOST; i += 64) if ((int)i < _N) { _Cand[i*(_List+1)] = 0; { float m = _Radius+.012+min(length(_Pt[i].v),8)*_Frame; int3 a = (int3)floor((_Pt[i].x-m)*1000), b = (int3)ceil((_Pt[i].x+m)*1000); InterlockedMin(bLo0,a.x); InterlockedMin(bLo1,a.y); InterlockedMin(bLo2,a.z); InterlockedMax(bHi0,b.x); InterlockedMax(bHi1,b.y); InterlockedMax(bHi2,b.z); } }
+  GroupMemoryBarrierWithGroupSync(); if (t == 0) { _Box[0] = bLo0; _Box[1] = bLo1; _Box[2] = bLo2; _Box[3] = bHi0; _Box[4] = bHi1; _Box[5] = bHi2; } }
+float3 Close(float3 p, float3 a, float3 b, float3 c) {
+  float3 ab = b-a, ac = c-a, ap = p-a; float d1 = dot(ab,ap), d2 = dot(ac,ap); if (d1 <= 0 && d2 <= 0) return a;
+  float3 bp = p-b; float d3 = dot(ab,bp), d4 = dot(ac,bp); if (d3 >= 0 && d4 <= d3) return b; float vc = d1*d4-d3*d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) return a+ab*(d1/(d1-d3));
+  float3 cp = p-c; float d5 = dot(ab,cp), d6 = dot(ac,cp); if (d6 >= 0 && d5 <= d6) return c; float vb = d5*d2-d1*d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) return a+ac*(d2/(d2-d6));
+  float va = d3*d6-d5*d4; if (va <= 0 && d4-d3 >= 0 && d5-d6 >= 0) return b+(c-b)*((d4-d3)/((d4-d3)+(d5-d6))); float k = 1/(va+vb+vc); return a+ab*(vb*k)+ac*(vc*k); }
+// A skin that comes farther than this in one picture was put there, by a pose or a cut, and must not sweep the rope along. m
+float Far() { return clamp(8*_Frame,.1,.3); }
+// Every point gets the triangles it could reach during this picture.
+[numthreads(64,1,1)] void Near(uint t:SV_DispatchThreadID) {
+  if (t >= _Tris) return; int3 u = int3(t%_TriW,t/_TriW,0); float3 a = _TA.Load(u).xyz, b = _TB.Load(u).xyz, c = _TC.Load(u).xyz, a0 = _TA0.Load(u).xyz, b0 = _TB0.Load(u).xyz, c0 = _TC0.Load(u).xyz;
+  if (max(length(a-a0),max(length(b-b0),length(c-c0))) > Far()) { a0 = a; b0 = b; c0 = c; }
+  float3 lo = min(min(min(a,b),c),min(min(a0,b0),c0)), hi = max(max(max(a,b),c),max(max(a0,b0),c0)); if (any(hi*1000 < float3(_Box[0],_Box[1],_Box[2])) || any(lo*1000 > float3(_Box[3],_Box[4],_Box[5]))) return;
+  float go = max(length(a-a0),max(length(b-b0),length(c-c0)));
+  for (int i = 0; i < _N; i++) { float3 x = _Pt[i].x; float m = _Radius+.010+min(length(_Pt[i].v),8)*_Frame+go; if (any(x+m < lo) || any(x-m > hi)) continue; float3 d = x-Close(x,a,b,c); if (dot(d,d) > m*m) continue; uint at; InterlockedAdd(_Cand[i*(_List+1)],1,at); if (at < (uint)_List) _Cand[i*(_List+1)+1+at] = t; } }
+groupshared float3 gX[MOST], gV[MOST], gP[MOST], gD[MOST]; groupshared float gG[MOST], gL[MOST], gC[MOST]; groupshared float3 gN[MOST];   // gC = how freely it is pushed out, gN = where it was pushed last
+// Before its first point the rope goes on straight, so a stiff one leaves its source in the right direction
+float3 Place(int i) { return i < 0 ? gX[0]+(gX[0]-gX[1])*-i : gX[i]; }
+float3 Bow(int i, int m) { return i <= -m || i+m >= _N ? 0 : Place(i-m)-2*Place(i)+Place(i+m); }
+// The same for how fast it is being bent
+float3 Pace(int i) { return i < 0 ? gV[0]+(gV[0]-gV[1])*-i : gV[i]; }
+float3 Bend(int i, int m) { return i <= -m || i+m >= _N ? 0 : Pace(i-m)-2*Pace(i)+Pace(i+m); }
+bool Held(int i) { return i < 2; }
+float3 Pin(int i, float part) { return lerp(_At0,_At1,part)+normalize(lerp(_Dir0,_Dir1,part)+1e-5)*_Ds*i; }
+void Rub(inout float3 x, float3 from, float3 n, float deep, float3 go) { float3 d = x-from-go; d -= n*dot(d,n); float l = length(d); if (l > 1e-9) x -= d*min(1,_Rub*deep/l); }
+// Out of what it is in: what it moved into this step at once, the rest at 1 m/s at most, and none of that rest counts as speed (free). Or a rope between layers of cloth is shot out. Pushed to and fro between two layers it is pushed ever less, or it trembles.
+void Push(inout float3 x, inout float3 free, float3 from, float3 n, float deep, float3 go, float h, int i) { gC[i] = dot(n,gN[i]) < -.2 ? gC[i]*.6 : min(1,gC[i]+.0001); gN[i] = n; float into = max(0,-dot(x-from-go,n)), more = min(max(deep-into,0),h*gC[i]); deep = min(deep,into)+more; x += n*deep; free += n*more; Rub(x,from,n,deep,go); }
+[numthreads(64,1,1)] void Move(uint t:SV_GroupIndex) {
+  int i; float h = _Frame/_Sub;
+  for (i = t; i < MOST; i += 64) { gX[i] = _Pt[i].x; gV[i] = _Pt[i].v; gG[i] = _Pt[i].ghost; gC[i] = _Pt[i].calm; gN[i] = 0; gP[i] = gX[i]; gD[i] = 0; }
+  GroupMemoryBarrierWithGroupSync();
+  [loop] for (int s = 0; s < _Sub; s++) { float part = (s+1.0)/_Sub;
+    for (i = t; i < _N; i += 64) { if (Held(i)) { gP[i] = Pin(i,part); continue; }
+      float3 a = float3(0,-9.81,0)-gV[i]*_Air;
+      // Against being bent: the three bows this point is part of
+      a += ((2*Bow(i,1)-Bow(i-1,1)-Bow(i+1,1))*_Bend+(2*Bow(i,_Far)-Bow(i-_Far,_Far)-Bow(i+_Far,_Far))*_BendFar)/(h*h);
+      a += (2*Bend(i,_Far)-Bend(i-_Far,_Far)-Bend(i+_Far,_Far))*_Slow/h;   // without this a stiff rope that stands on something in a bow never comes to rest
+      float3 e = 0; if (i > 0) e += gV[i-1]-gV[i]; if (i < _N-1) e += gV[i+1]-gV[i];
+      float3 v = gV[i]+a*h+e*_Inner; float l = length(v); if (l > 20) v *= 20/l; gP[i] = gX[i]+v*h; }
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (int k = 0; k < _Iter*2; k++) {
+      for (i = t*2+(k&1); i < _N-1; i += 128) { float3 d = gP[i+1]-gP[i]; float l = max(length(d),1e-7), w0 = Held(i) ? 0 : 1, w1 = Held(i+1) ? 0 : 1; if (w0+w1 == 0) continue;
+        float soft = _Give/(h*h), c = l-_Ds, m = c*(w0+w1)/(w0+w1+soft); m = max(m,l-_Ds*_Max); d *= m/(l*(w0+w1)); gP[i] += d*w0; gP[i+1] -= d*w1; }
+      GroupMemoryBarrierWithGroupSync(); }
+    // The rope does not pass through itself
+    for (i = t; i < _N; i += 64) { float pullNow = max(i > 0 ? max(length(gP[i]-gP[i-1]),length(gX[i]-gX[i-1])) : 0,i < _N-1 ? max(length(gP[i+1]-gP[i]),length(gX[i+1]-gX[i])) : 0);   // before and after it was pushed out of what it touches
+       gL[i] = pullNow; float3 all = 0; float n = 0; if (!Held(i)) [loop] for (int j = 0; j < _N;) { float3 d = gP[i]-gP[j]; float l = length(d), gap = min(_Radius*2,abs(i-j)*_Ds*.6); if (l < gap && l > 1e-6 && abs(i-j) > 2) { all += d/l*(gap-l)*.5; n++; } j += max(1,(int)((l-_Radius*2)/(_Ds*_Max))); }   // the points after a distant one cannot be near yet
+      gD[i] = n > 0 ? all/max(n*.6,1) : 0; }
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < _N; i += 64) { if (!Held(i)) { float3 x = gP[i]+gD[i], from = gX[i], free = 0, start = x;
+        gG[i] = gL[i] > _Ds*_Snap && (_MeshOn || _ShapeCount > 0) ? .15 : max(gG[i]-h,0); float deep = _Floor+_Radius-x.y; if (deep > 0) { x.y += deep; Rub(x,from,float3(0,1,0),deep,0); }
+        for (int sh = 0; sh < _ShapeCount; sh++) { if (_Shapes[sh].kind >= 5) continue; float3 n, go; float d = Wall(_Shapes[sh],x,part,n,go); if (d >= _Radius) continue; if (gG[i] > 0) gG[i] = max(gG[i],h*2); else Push(x,free,from,n,_Radius-d,go,h,i); }
+        uint cnt = _MeshOn ? min(_Cand[i*(_List+1)],(uint)_List) : 0; float best = 1e9, away = 0; float3 bn = 0, bg = 0;
+        for (uint k2 = 0; k2 < cnt; k2++) { uint tr = _Cand[i*(_List+1)+1+k2]; int3 u = int3(tr%_TriW,tr/_TriW,0); float3 a1 = _TA.Load(u).xyz, b1 = _TB.Load(u).xyz, c1 = _TC.Load(u).xyz, a0 = _TA0.Load(u).xyz, b0 = _TB0.Load(u).xyz, c0 = _TC0.Load(u).xyz; if (max(length(a1-a0),max(length(b1-b0),length(c1-c0))) > Far()) { a0 = a1; b0 = b1; c0 = c1; }
+          float3 a = lerp(a0,a1,part), b2 = lerp(b0,b1,part), c = lerp(c0,c1,part), q = Close(x,a,b2,c), d = x-q, f = cross(b2-a,c-a); float fl = length(f); if (fl < 1e-12) continue; f /= fl; float l = length(d), side = dot(d,f), g = l+.00005*(1-abs(side)/max(l,1e-7));
+          if (g < best) { best = g; bn = l > 1e-7 ? d/l*(side < 0 ? -1 : 1) : f; away = side < 0 ? -l : l; bg = ((a1-a0)+(b1-b0)+(c1-c0))/3/_Sub; } }
+        if (best < 1e8) { deep = _Radius-away; if (gG[i] > 0 && deep > 0) gG[i] = max(gG[i],h*2); else if (deep > 0) Push(x,free,from,bn,deep,bg,h,i); }
+        gP[i] = x; gX[i] += free; if (all(x == start)) gC[i] = min(1,gC[i]+.01); }
+      gV[i] = (gP[i]-gX[i])/h; gX[i] = gP[i]; }
+    GroupMemoryBarrierWithGroupSync(); }
+  for (i = t; i < _N; i += 64) { Pt p; p.x = gX[i]; p.v = gV[i]; p.ghost = gG[i]; p.calm = gC[i]; _Pt[i] = p; } }
+// A steady sideways direction along the rope, so the skin drawn around it does not twist
+[numthreads(1,1,1)] void Turn() { float3 u = 0;
+  for (int i = 0; i < _N; i++) { float3 f = normalize(_Pt[min(i+1,_N-1)].x-_Pt[max(i-1,0)].x+float3(0,-1e-9,0)); if (i == 0) u = abs(f.x) < .8 ? float3(1,0,0) : float3(0,0,1); u -= f*dot(u,f); if (dot(u,u) < 1e-8) { u = abs(f.x) < .8 ? float3(1,0,0) : float3(0,0,1); u -= f*dot(u,f); } u = normalize(u);
+    float l = i < _N-1 ? length(_Pt[i+1].x-_Pt[i].x) : _Ds, k = i > 0 ? length(_Pt[i].x-_Pt[i-1].x) : l; Ring r; r.x = _Pt[i].x; r.u = u; r.len = (l+k)*.5/_Ds; r.r = _Radius*clamp(sqrt(1/max(r.len,.2)),.55,1.12); _Ring[i] = r; } }

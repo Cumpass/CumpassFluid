@@ -1,0 +1,391 @@
+// Viscoelastic liquid: particles carry the material, a grid solves the motion (MLS-MPM).
+// g = springiness (m2/s2), tau = seconds until the liquid forgets its shape. Thickness (viscosity) = g * tau.
+#pragma kernel Emit
+#pragma kernel Clear
+#pragma kernel Give GIVE
+#pragma kernel Take TAKE
+#pragma kernel Move GIVE TAKE
+#pragma kernel Count
+#pragma kernel Order
+#pragma kernel Place
+#pragma kernel Mark
+#pragma kernel Inside
+#pragma kernel Splat
+#pragma kernel Field
+#pragma kernel Restless
+#pragma kernel Edges
+#pragma kernel NoEdges
+#pragma kernel List
+#pragma kernel GridLive
+#pragma kernel Limit
+#pragma kernel NoShares
+#pragma kernel Shares
+#pragma kernel Throw
+#pragma kernel Fly
+#pragma kernel MeshNone
+#pragma kernel MeshPairs
+#pragma kernel MeshBig
+#pragma kernel MeshLimit
+#pragma kernel MeshEmpty
+#pragma kernel MeshFill
+#define FIX 65536.0
+struct P { float3 x; float rho; float3 v; float on;   // on = 0 for nothing, else the number of the tap it came from, counted from 1
+  float3 c0, c1, c2; float3 bd, bo; };   // b = symmetric stretch: diagonal bd, off-diagonal bo (xy, yz, zx)
+RWStructuredBuffer<P> _P, _Q;   // _Q = the same drops for the length of a frame, neighbours next to each other, which is much quicker to read
+RWStructuredBuffer<int> _M;       // 4 ints per cell: momentum xyz, mass
+RWStructuredBuffer<float4> _V;
+StructuredBuffer<float2> _Disc;
+int _Count, _Start, _PerLayer, _New, _Seed, _Cap; int3 _N; float3 _Origin; float _Calm, _Dx, _Dt, _Sound, _Stick, _Drag, _Cohesion;
+float _Loose; float3 _Nozzle, _Dir; float _Speed, _Gap, _Phase;
+float3 _TapVel, _NozzleOld; float _Floor; int _Tap, _DiscAt;
+// A quick stream would need a run-up so long that it starts below the floor or outside the box. So new drops wait right behind the mouth: rho below 0 is the way they still have to go.
+// What a drop has to know about its own tap. With one tap in play _Mixed is 0 and every extra sum below is skipped.
+struct Tap { float3 at; float speed; float3 dir; float radius; float3 vel; float g, tau, stick, drag, breakup; };
+StructuredBuffer<Tap> _Taps; int _Mixed; float _Clock;
+RWStructuredBuffer<int> _S;       // 2 ints per cell: stick and drag, weighted by mass
+RWStructuredBuffer<int> _W;       // 8 ints per cell: how much of the liquid came from each tap
+Tap Of(P p) { return _Taps[(int)(p.on-.5)]; }
+
+// The box is far too big to store. Only 4x4x4 blocks near liquid get a place in the pool: _Map holds that place for every block of the box, 0 = none.
+// Place 0 is a dump: if the pool ever runs out, drops there simply stand still.
+RWStructuredBuffer<uint> _Map; int _Pool;
+int Block(int3 b) { int3 n = _N/4; return b.x+n.x*(b.y+n.y*b.z); }
+int Id(int3 c) { int3 l = c&3; return _Map[Block(c>>2)]*64+l.x+4*(l.y+4*l.z); }
+float Hash(uint n) { n = (n<<13)^n; n = n*(n*n*15731u+789221u)+1376312589u; return (n&0x7fffffffu)/2147483647.0; }
+void Weights(float3 x, out int3 b, out float3 f, out float3 w[3]) { float3 g = (x-_Origin)/_Dx; b = (int3)floor(g-.5); f = g-(float3)b; w[0] = .5*(1.5-f)*(1.5-f); w[1] = .75-(f-1)*(f-1); w[2] = .5*(f-.5)*(f-.5); }
+
+[numthreads(64,1,1)] void Emit(uint3 id:SV_DispatchThreadID) {
+    int i = id.x; if (i >= _New) return; int layer = i/_PerLayer; float2 d = _Disc[_DiscAt+i%_PerLayer]; float3 s = normalize(cross(_Dir, abs(_Dir.y) > .9 ? float3(1,0,0) : float3(0,1,0))), t = cross(_Dir, s);
+    uint h = (uint)(_Seed+i)*3u; float3 j = (float3(Hash(h),Hash(h+1u),Hash(h+2u))-.5)*_Gap*float3(.3,.3,_Loose);   // spread evenly along the stream, or it tears when it stretches
+    float along = _Phase+layer*_Gap; float3 from = lerp(_Nozzle, _NozzleOld, saturate(along/max(_Speed/60,1e-5)));   // a moving tap leaves a line, not steps
+    P p = (P)0; p.x = from-_Dir*(3.5*_Gap+_Speed/30-along)+s*(d.x+j.x)+t*(d.y+j.y)+_Dir*j.z; p.v = _Dir*_Speed+_TapVel; p.rho = 1; p.bd = 1; p.on = _Tap+1; { float wait = 3.5*_Gap+_Speed/30-along-6*_Gap; if (wait > 0) { p.x += _Dir*wait; p.rho = -wait; } } _P[(_Start+i)%_Cap] = p;   // the oldest drops make room for new ones
+}
+// Smallest principal stretch of a symmetric 3x3.
+float Least(float3 d, float3 o) { float m = (d.x+d.y+d.z)/3; float3 e = d-m; float p = sqrt((dot(e,e)+2*dot(o,o))/6); if (p < 1e-5) return m; e /= p; o /= p; float det = e.x*(e.y*e.z-o.y*o.y)-o.x*(o.x*e.z-o.y*o.z)+o.z*(o.x*o.y-e.y*o.z); return m+2*p*cos(acos(clamp(det*.5,-1,1))/3+2.0943951); }
+// Shapes to collide with, each as three matrix rows: world to shape now, the same a frame ago, and how far a point of the shape moved in that frame.
+struct Shape { float4 a0, a1, a2, b0, b1, b2, m0, m1, m2; int kind; int3 pad; };
+StructuredBuffer<Shape> _Shapes; int _ShapeCount, _Holes; float _Part;   // _Holes = which of them are holes, one bit for each. _Part = how much of the frame has passed
+// One face of a shape: f and g are its distance and direction inside the unscaled shape. Dividing by the length of the world direction gives real distance under any stretching.
+void Face(float f, float3 g, float3 r0, float3 r1, float3 r2, inout float dist, inout float3 n) { float3 w = r0*g.x+r1*g.y+r2*g.z; float l = max(length(w),1e-6); if (f/l > dist) { dist = f/l; n = w/l; } }
+float Touch(Shape s, float3 x, out float3 n, out float3 vel) {
+    float4 r0 = lerp(s.b0,s.a0,_Part), r1 = lerp(s.b1,s.a1,_Part), r2 = lerp(s.b2,s.a2,_Part), h = float4(x,1); float3 p = float3(dot(r0,h),dot(r1,h),dot(r2,h)); float dist = -1e9; n = float3(0,1,0); vel = 0;
+    if (any(abs(p) > (s.kind == 3 ? .15 : .1))) return 1;   // clearly outside
+    float3 sg = float3(p.x < 0 ? -1 : 1, p.y < 0 ? -1 : 1, p.z < 0 ? -1 : 1);
+    if (s.kind == 0 || s.kind == 6) { Face(abs(p.x)-.05, float3(sg.x,0,0), r0.xyz,r1.xyz,r2.xyz, dist,n); Face(abs(p.y)-.05, float3(0,sg.y,0), r0.xyz,r1.xyz,r2.xyz, dist,n); Face(abs(p.z)-.05, float3(0,0,sg.z), r0.xyz,r1.xyz,r2.xyz, dist,n); }
+    else if (s.kind == 1 || s.kind == 7) { float l = max(length(p),1e-6); Face(l-.05, p/l, r0.xyz,r1.xyz,r2.xyz, dist,n); }
+    else if (s.kind == 2 || s.kind == 5) { float l = max(length(p.xz),1e-6); Face(l-.05, float3(p.x,0,p.z)/l, r0.xyz,r1.xyz,r2.xyz, dist,n); Face(abs(p.y)-.05, float3(0,sg.y,0), r0.xyz,r1.xyz,r2.xyz, dist,n); }
+    else if (s.kind == 4) { float l = max(length(p),1e-6); float side = l < .047 ? -1 : 1; Face(abs(l-.047)-.003, p*(side/l), r0.xyz,r1.xyz,r2.xyz, dist,n); Face(p.y, float3(0,1,0), r0.xyz,r1.xyz,r2.xyz, dist,n); }
+    else { float l = max(length(p.xz),1e-6); float side = l < .09 ? -1 : 1; Face(abs(l-.09)-.01, float3(p.x,0,p.z)*(side/l), r0.xyz,r1.xyz,r2.xyz, dist,n); Face(abs(p.y)-.01, float3(0,sg.y,0), r0.xyz,r1.xyz,r2.xyz, dist,n); }
+    if (dist < 0 || s.kind >= 5) { float4 u = float4(p,1); vel = float3(dot(s.m0,u),dot(s.m1,u),dot(s.m2,u)); } return dist;
+}
+// The same with holes: solid is what lies inside the shape and outside every hole. The wall of a hole pushes towards its middle, so nothing gets stuck in the solid beside it.
+float Wall(Shape s, uint holes, float3 x, out float3 n, out float3 vel) {
+    float dist = Touch(s, x, n, vel);
+    if (dist < 0) for (; holes; holes &= holes-1) { float3 m, u; float d = Touch(_Shapes[firstbitlow(holes)], x, m, u); if (d < .99 && -d > dist) { dist = -d; n = -m; vel = u; } }
+    return dist; }
+// Which shapes come near a ball of radius r around c at any time during this frame, one bit for each. Everything else need not be looked at.
+uint Around(float3 c, float r) {
+    uint m = 0; float4 h = float4(c,1);
+    for (int i = 0; i < _ShapeCount; i++) { Shape s = _Shapes[i]; float3 a = float3(dot(s.a0,h),dot(s.a1,h),dot(s.a2,h)), b = float3(dot(s.b0,h),dot(s.b1,h),dot(s.b2,h)), l = float3(length(s.a0.xyz),length(s.a1.xyz),length(s.a2.xyz)); if (all(abs(a+b)*.5 < (s.kind == 3 ? float3(.1,.01,.1) : .05)+r*l+abs(a-b)*.5)) m |= 1u<<i; }
+    return m; }
+// ---- any mesh ----
+// Triangles near liquid are written into two sets of cells: at the grid points (band 13 mm at size 1) for the flow, and in cells a quarter as wide for the single drops.
+// A cell only remembers which triangle is nearest; the distance to that triangle, where it is at this moment, is then worked out exactly.
+StructuredBuffer<uint> _Live; int3 Corner(uint q);
+#define FN 16
+Texture2D<float4> _TA, _TB, _TC, _TA0, _TB0, _TC0; int _Tris, _TriW, _Bricks, _MeshOn; float _From, _To, _PerFrame;   // _From.._To = the part of the frame this step covers
+RWStructuredBuffer<uint> _CoarseW, _FineW, _BrickW, _Cnt; RWStructuredBuffer<uint2> _PairsW;
+StructuredBuffer<uint> _CoarseR, _FineR, _BrickR, _CntR; StructuredBuffer<uint2> _PairsR;
+void Tri(uint t, float part, out float3 a, out float3 b, out float3 c) { int3 p = int3(t%(uint)_TriW,t/(uint)_TriW,0); a = lerp(_TA0[p.xy].xyz,_TA[p.xy].xyz,part); b = lerp(_TB0[p.xy].xyz,_TB[p.xy].xyz,part); c = lerp(_TC0[p.xy].xyz,_TC[p.xy].xyz,part); }
+// Nearest point of a triangle, as shares of its corners.
+float3 Nearest(float3 p, float3 a, float3 b, float3 c) {
+    float3 ab = b-a, ac = c-a, ap = p-a; float d1 = dot(ab,ap), d2 = dot(ac,ap); if (d1 <= 0 && d2 <= 0) return float3(1,0,0);
+    float3 bp = p-b; float d3 = dot(ab,bp), d4 = dot(ac,bp); if (d3 >= 0 && d4 <= d3) return float3(0,1,0);
+    float vc = d1*d4-d3*d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) { float v = d1/(d1-d3); return float3(1-v,v,0); }
+    float3 cp = p-c; float d5 = dot(ab,cp), d6 = dot(ac,cp); if (d6 >= 0 && d5 <= d6) return float3(0,0,1);
+    float vb = d5*d2-d1*d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) { float w = d2/(d2-d6); return float3(1-w,0,w); }
+    float va = d3*d6-d5*d4; if (va <= 0 && d4-d3 >= 0 && d5-d6 >= 0) { float w = (d4-d3)/((d4-d3)+(d5-d6)); return float3(0,1-w,w); }
+    float k = 1/max(va+vb+vc,1e-20); return float3(1-(vb+vc)*k,vb*k,vc*k); }
+float Meet(uint t, float3 x, out float3 n, out float3 vel) {
+    float3 a, b, c, a0, b0, c0; float part = lerp(_From,_To,_Part); Tri(t,part,a,b,c); Tri(t,0,a0,b0,c0); float3 w = Nearest(x,a,b,c), q = a*w.x+b*w.y+c*w.z, d = x-q, f = cross(b-a,c-a); f /= max(length(f),1e-12); float l = length(d), s = dot(d,f) < 0 ? -1 : 1; n = l > 1e-4 ? d*(s/l) : f;
+    float3 a1, b1, c1; Tri(t,1,a1,b1,c1); vel = ((a1-a0)*w.x+(b1-b0)*w.y+(c1-c0)*w.z)*60*_PerFrame; return l*s; }
+// _Cnt: 0 pairs, 1 bricks, 2..4 and 5..7 lowest and highest block with liquid, 8 big triangles.
+#define PAIRS 262144u
+#define BIG 16384u
+[numthreads(64,1,1)] void MeshNone(uint3 g:SV_GroupID, uint t:SV_GroupIndex) {
+    _CoarseW[(g.x+1)*64+t] = 0xffffffff; if (t > 0) return; _BrickW[g.x+1] = 0; if (g.x == 0) _BrickW[0] = 0;
+    uint3 b = (uint3)Corner(_Live[g.x])/4; InterlockedMin(_Cnt[2],b.x); InterlockedMin(_Cnt[3],b.y); InterlockedMin(_Cnt[4],b.z); InterlockedMax(_Cnt[5],b.x); InterlockedMax(_Cnt[6],b.y); InterlockedMax(_Cnt[7],b.z);
+}
+struct Span { float3 a, n, lo, hi; float moved; };
+#define WIDE (1.6*_Dx)
+#define TIGHT (.5*_Dx)
+#define JUMP .3   // m in one frame. Faster than that was placed there, not moved.
+// False when the triangle has nothing to do with the liquid.
+bool Measure(uint t, out Span s, out int3 l, out int3 h) {
+    s = (Span)0; l = h = 0; int3 low = int3(_Cnt[2],_Cnt[3],_Cnt[4]), high = int3(_Cnt[5],_Cnt[6],_Cnt[7]); float3 from = _Origin+(float3)low*4*_Dx-WIDE, to = _Origin+(float3)(high+1)*4*_Dx+WIDE;
+    float3 a, b, c, d, e, f; Tri(t,1,a,b,c); s.lo = min(min(a,b),c); s.hi = max(max(a,b),c); if (any(s.lo > to+JUMP) || any(s.hi < from-JUMP)) return false;
+    Tri(t,0,d,e,f); s.moved = max(length(a-d),max(length(b-e),length(c-f))); if (s.moved > JUMP) return false; s.moved *= _To-_From;
+    float3 a1, b1, c1; Tri(t,_From,d,e,f); Tri(t,_To,a1,b1,c1); s.lo = min(min(min(a1,b1),c1),min(min(d,e),f)); s.hi = max(max(max(a1,b1),c1),max(max(d,e),f)); if (any(s.lo > to) || any(s.hi < from)) return false;
+    s.a = a1; s.n = cross(b1-a1,c1-a1); float len = length(s.n); if (!(len > 1e-14)) return false; s.n /= len;
+    l = clamp((int3)floor((s.lo-WIDE-_Origin)/(4*_Dx)),low,high); h = clamp((int3)floor((s.hi+WIDE-_Origin)/(4*_Dx)),low,high); return true;
+}
+void Consider(uint t, Span q, uint s, int3 b) {
+    float3 m = _Origin+(float3)(b*4+2)*_Dx; float far = abs(dot(m-q.a,q.n))-dot(abs(q.n),2*_Dx)-q.moved; if (far > WIDE || any(m+2*_Dx < q.lo-WIDE) || any(m-2*_Dx > q.hi+WIDE)) return;
+    bool fine = far < TIGHT && all(m+2*_Dx > q.lo-TIGHT) && all(m-2*_Dx < q.hi+TIGHT); uint at; InterlockedAdd(_Cnt[0],1,at); if (at < PAIRS) _PairsW[at] = uint2(t,s|(fine ? 0x80000000u : 0));
+    if (fine) { uint was; InterlockedCompareExchange(_BrickW[s],0,0xffffffff,was); if (was == 0) { uint i; InterlockedAdd(_Cnt[1],1,i); _BrickW[s] = (int)i < _Bricks ? i+1 : 0xfffffffe; } }
+}
+RWStructuredBuffer<uint> _BigW; StructuredBuffer<uint> _BigR;
+[numthreads(64,1,1)] void MeshPairs(uint3 id:SV_DispatchThreadID) {
+    Span q; int3 l, h; if ((int)id.x >= _Tris || !Measure(id.x,q,l,h)) return;
+    // One thread cannot walk through all the blocks of a floor, so big ones are shared out below.
+    int3 n = h-l+1; if (n.x*n.y*n.z > 64) { uint at; InterlockedAdd(_Cnt[8],1,at); if (at < BIG) _BigW[at] = id.x; return; }
+    for (int z = l.z; z <= h.z; z++) for (int y = l.y; y <= h.y; y++) for (int x = l.x; x <= h.x; x++) { uint s = _Map[Block(int3(x,y,z))]; if (s != 0) Consider(id.x,q,s,int3(x,y,z)); }
+}
+[numthreads(64,1,1)] void MeshBig(uint3 g:SV_GroupID, uint t:SV_GroupIndex) {
+    int3 b = Corner(_Live[g.x])/4; uint n = min(_Cnt[8],BIG); for (uint i = t; i < n; i += 64) { Span q; int3 l, h; uint k = _BigR[i]; if (Measure(k,q,l,h) && all(b >= l) && all(b <= h)) Consider(k,q,g.x+1,b); }
+}
+RWByteAddressBuffer _MeshArgs;   // bytes 0: pairs in rows of 1024, 16: bricks
+[numthreads(1,1,1)] void MeshLimit() { uint n = min(_Cnt[0],PAIRS); _MeshArgs.Store3(0,uint3(min(n,1024),(n+1023)/1024,1)); _MeshArgs.Store3(16,uint3(min(_Cnt[1],(uint)_Bricks),1,1)); }
+[numthreads(64,1,1)] void MeshEmpty(uint3 g:SV_GroupID, uint t:SV_GroupIndex) { for (uint i = t; i < FN*FN*FN; i += 64) _FineW[g.x*FN*FN*FN+i] = 0xffffffff; }
+// Nearest first; at a shared edge the triangle that faces the point more squarely wins, or the side would be a matter of luck.
+uint Key(float3 p, float3 a, float3 b, float3 c, float3 f, float band, uint t) { float3 w = Nearest(p,a,b,c), d = p-(a*w.x+b*w.y+c*w.z); float l = length(d); if (l > band) return 0xffffffff; float k = l+band*.004*(1-abs(dot(d,f))/max(l,1e-7)); return ((uint)(saturate(k/(band*1.01))*4094)<<20)|t; }
+[numthreads(64,1,1)] void MeshFill(uint3 g:SV_GroupID, uint t:SV_GroupIndex) {
+    uint number = g.y*1024+g.x; if (number >= _CntR[0]) return; uint2 pair = _PairsR[number]; uint s = pair.y&0x7fffffffu, i; float3 a, b, c; Tri(pair.x,(_From+_To)*.5,a,b,c); float3 f = cross(b-a,c-a); f /= max(length(f),1e-12); float3 corner = _Origin+(float3)Corner(_Live[s-1])*_Dx, lo = min(min(a,b),c), hi = max(max(a,b),c);
+    float3 d, e, q; Tri(pair.x,_From,d,e,q); float moved = max(length(a-d),max(length(b-e),length(c-q))), band = 1.6*_Dx; { float3 p = corner+float3(t&3,(t>>2)&3,t>>4)*_Dx; uint k = Key(p,a,b,c,f,band,pair.x); if (k != 0xffffffff) InterlockedMin(_CoarseW[s*64+t],k); }
+    uint br = _BrickR[s]; if (!(pair.y>>31) || br == 0 || br >= 0xfffffffe) return; float h = _Dx*4/FN; band = .5*_Dx+moved; int3 l = clamp((int3)floor((lo-band-corner)/h),0,FN-1), u = clamp((int3)floor((hi+band-corner)/h),0,FN-1), n = u-l+1; uint all3 = n.x*n.y*n.z;
+    for (i = t; i < all3; i += 64) { int3 v = l+int3(i%n.x,(i/n.x)%n.y,i/(n.x*n.y)); uint k = Key(corner+((float3)v+.5)*h,a,b,c,f,band,pair.x); if (k != 0xffffffff) InterlockedMin(_FineW[(br-1)*FN*FN*FN+v.x+FN*(v.y+FN*v.z)],k); }
+}
+// The triangle next to a drop, or 0xffffffff.
+uint Beside(float3 x) { float3 g = (x-_Origin)/_Dx*.25; int3 b = (int3)floor(g); uint br = _BrickR[_Map[Block(b)]]; if (br == 0 || br >= 0xfffffffe) return 0xffffffff; int3 v = min((int3)((g-(float3)b)*FN),FN-1); uint k = _FineR[(br-1)*FN*FN*FN+v.x+FN*(v.y+FN*v.z)]; return k == 0xffffffff ? k : k&0xfffff; }
+// Solid things. Stick 1 = clings, 0 = slides off. With little stick a thin film clings, a layer about a cell thick slides far more easily: what is thin runs out and stays together instead of flying apart.
+// full = density here against what a thick layer would have this deep (d cells) inside the solid.
+float _StepShare;
+void Solid(inout float3 v, float dist, float3 n, float stick, float rho) {
+    if (dist > 0) return; float d = min(-dist/_Dx,1.3), full = saturate(rho/(8*(d < .5 ? .5-.75*d+d*d*d/3 : (1.5-d)*(1.5-d)*(1.5-d)/6)));
+    float set = 1-pow(saturate(1-stick),1/_StepShare), slide = 1.2*full*saturate(1.5-5*set);   // the setting as on the slider; from 30 % up nothing changes
+    if (slide > 0) stick = 1-pow(saturate(1-pow(saturate(set),1+slide)),_StepShare);
+    float vn = dot(v, n); float3 t = v-n*vn; v = t*(1-stick)+n*max(vn, 0)*(1-stick);
+}
+groupshared uint gNear;
+void Cell(int k, int3 c) {
+    int m = _M[k*4+3]; if (m <= 0) { _V[k] = 0; return; } float rho = m/FIX;
+    float3 v = float3(_M[k*4],_M[k*4+1],_M[k*4+2])/m; v.y -= 9.81*_Dt; float stick = _Stick, drag = _Drag; if (_Mixed) { stick = (float)_S[k*2]/m; drag = (float)_S[k*2+1]/m; } if (v.y < 0) v.y /= 1+9.81*_Dt*drag; float3 x = _Origin+((float3)c+.0)*_Dx;
+    Solid(v, x.y-_Floor, float3(0,1,0), stick, rho); uint holes = gNear&(uint)_Holes; for (uint left = gNear&~holes; left; left &= left-1) { float3 n, vel; float dist = Wall(_Shapes[firstbitlow(left)], holes, x, n, vel); if (dist < 0) { v -= vel; Solid(v, dist, n, stick, rho); v += vel; } }
+    if (_MeshOn) { uint t = _CoarseR[k]; if (t != 0xffffffff) { float3 n, vel; float dist = Meet(t&0xfffff, x, n, vel); if (dist < 0) { v -= vel; Solid(v, dist, n, stick, rho); v += vel; } } }
+    float s = length(v), top = .9*_Dx/_Dt; if (s > top) v *= top/s; _V[k] = float4(v, m/FIX);
+}
+
+// Once per frame each particle marks the blocks it can reach during that frame. Those get a place and are solved.
+#define PAD 6
+RWStructuredBuffer<uint> _LiveOut, _Bin; float _Frame;
+[numthreads(64,1,1)] void Mark(uint3 id:SV_DispatchThreadID) {
+    if ((int)id.x >= _Count || _P[id.x].on < .5) return; float3 x = _P[id.x].x, y = x+_P[id.x].v*_Frame; int3 a = clamp((int3)floor((min(x,y)-_Origin)/_Dx)-PAD, 0, _N-1)/4, b = clamp((int3)floor((max(x,y)-_Origin)/_Dx)+PAD, 0, _N-1)/4;
+    for (int i = a.x; i <= b.x; i++) for (int j = a.y; j <= b.y; j++) for (int l = a.z; l <= b.z; l++) _Map[Block(int3(i,j,l))] = 0xffffffff;
+}
+[numthreads(64,1,1)] void List(uint3 id:SV_DispatchThreadID) {
+    uint q = id.x+id.y*(_N.x/4)*(_N.y/4);   // in layers, because one direction may not go over 65535 groups
+    if (_Map[q] != 0xffffffff) { _Map[q] = 0; return; }
+    uint n = _LiveOut.IncrementCounter(); bool room = (int)n < _Pool-1; if (room) { _LiveOut[n] = q; _Bin[n*4+4] = 0; } _Map[q] = room ? n+1 : 0;
+}
+RWByteAddressBuffer _Args;
+[numthreads(1,1,1)] void Limit() { _Args.Store(0, min(_Args.Load(0), (uint)_Pool-1)); }
+int3 Corner(uint q) { int3 n = _N/4; return int3(q%n.x, (q/n.x)%n.y, q/(n.x*n.y))*4; }
+// After the box moved: drop what is now outside, before anything touches the grid.
+[numthreads(64,1,1)] void Inside(uint3 id:SV_DispatchThreadID) { P p = _P[id.x]; if ((int)id.x >= _Count || p.on < .5) return; bool gone = any(p.x < _Origin+2.5*_Dx) || any(p.x > _Origin+((float3)_N-3.5)*_Dx);
+    Tap tap = _Taps[(int)(p.on-.5)]; gone = gone || (p.rho < 0 && tap.speed <= 0); if (tap.speed < 0) { float3 q = p.x-tap.at; float back = -dot(q,tap.dir); q += tap.dir*back; gone = gone || (back > 0 && back < 6*_Gap-tap.speed/20 && dot(q,q) < tap.radius*tap.radius*1.7); }   // its tap was shut just now
+    if (gone) { p.on = 0; _P[id.x] = p; } }
+// For drawing: how full each cell is, 1 inside the liquid. Dividing by the crowding around a drop keeps thin films and single drops visible.
+float _Ahead;   // seconds since the last step: the picture shows the drops where they have got to by now, so it stays smooth at any number of pictures a second
+[numthreads(64,1,1)] void Splat(uint3 id:SV_DispatchThreadID) {
+    P p = _P[id.x]; if ((int)id.x >= _Count || p.on < .5 || p.rho < 0) return; float3 go = p.v*_Ahead; go *= min(1,1.5*_Dx/max(length(go),1e-6)); p.x += go; float pull = 0; int3 b; float3 f, w[3]; Weights(p.x, b, f, w); float m = FIX/(8*max(p.rho,.07));
+    { Tap tap = Of(p); float3 q0 = p.x-tap.at-tap.vel*_Ahead; float back = -dot(q0,tap.dir); float3 side = q0+tap.dir*back; if (tap.speed > 0 && back > 2.5*_Gap && dot(side,side) < tap.radius*tap.radius*1.7) m *= saturate(3.5-back/_Gap); pull = saturate(2-tap.g*tap.tau/.002)*smoothstep(.2,1.2,length(p.v))*saturate(-back/(4*_Dx))*smoothstep(.055,.12,p.rho); }   // new layers start two steps farther up and come into view at a fixed place, or the top of the stream would jump by a layer
+    int side = pull > .05 ? 1 : 0; float3 way = p.v/max(length(p.v),1e-4)*pull*1.6*_Dx, mid = p.x;   // quick thin liquid is drawn out along its way, or a falling stream looks like beads; a lone drop stays round, drawn out it would fade away
+    for (int s = -side; s <= side; s++) { float part = side == 0 ? 1 : s == 0 ? .4 : .3; Weights(mid+way*s, b, f, w);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) for (int l = 0; l < 3; l++) { int k = Id(b+int3(i,j,l)); float q = w[i].x*w[j].y*w[l].z*part; InterlockedAdd(_M[k*4+3], (int)(m*q)); if (_Mixed) InterlockedAdd(_W[k*8+(int)(p.on-.5)], (int)(q*FIX)); } }
+}
+RWTexture3D<float2> _FieldOut;
+// Only with several taps: whose liquid is where, as shares that add up to 1, in the same bricks. The neighbours are mixed in so that the skin of the liquid has shares too.
+[numthreads(4,4,4)] void NoShares(uint3 g:SV_GroupID, uint3 t:SV_GroupThreadID) { int k = ((g.x+1)*64+t.x+4*(t.y+4*t.z))*8; for (int i = 0; i < 8; i++) _W[k+i] = 0; }
+RWTexture3D<unorm float4> _ShareOutA, _ShareOutB;
+[numthreads(5,5,5)] void Shares(uint3 g:SV_GroupID, uint3 t:SV_GroupThreadID) {
+    int3 c = Corner(_Live[g.x])+(int3)t; uint s = g.x+1; float4 a = 0, b = 0;
+    for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) { int3 d = int3(x,y,z); int k = Id(clamp(c+d,0,_N-1)); if (k < 64) continue; k *= 8; float w = exp(-dot(d,d)*.7); a += w*float4(_W[k],_W[k+1],_W[k+2],_W[k+3]); b += w*float4(_W[k+4],_W[k+5],_W[k+6],_W[k+7]); }
+    float all = dot(a+b,1); uint3 o = uint3(s%64, (s/64)%64, s/4096)*5+t; _ShareOutA[o] = all > 0 ? a/all : 0; _ShareOutB[o] = all > 0 ? b/all : 0;
+}
+// Solves a block and empties its sums at once, so no separate clearing pass is needed.
+[numthreads(4,4,4)] void GridLive(uint3 g:SV_GroupID, uint3 t:SV_GroupThreadID) {
+    if (all(t == 0)) gNear = Around(_Origin+((float3)Corner(_Live[g.x])+1.5)*_Dx, 3*_Dx); GroupMemoryBarrierWithGroupSync();
+    int k = (g.x+1)*64+t.x+4*(t.y+4*t.z); Cell(k, Corner(_Live[g.x])+(int3)t); if (_Mixed) { _S[k*2] = 0; _S[k*2+1] = 0; } k *= 4; _M[k] = 0; _M[k+1] = 0; _M[k+2] = 0; _M[k+3] = 0;
+}
+// Leaves the sums empty for the next frame. The dump at place 0 goes along with the first block.
+[numthreads(4,4,4)] void Clear(uint3 g:SV_GroupID, uint3 t:SV_GroupThreadID) {
+    int l = t.x+4*(t.y+4*t.z), k = (g.x+1)*64+l; _M[k*4] = 0; _M[k*4+1] = 0; _M[k*4+2] = 0; _M[k*4+3] = 0; if (g.x == 0) { _M[l*4] = 0; _M[l*4+1] = 0; _M[l*4+2] = 0; _M[l*4+3] = 0; if (_Mixed) { _S[l*2] = 0; _S[l*2+1] = 0; } }
+}
+// ---- drops grouped by block ----
+// Once per frame. _Bin holds for every place: number of drops, where its list starts, how many are filled in. The lists stand in _Order in any order, so no running sum is needed.
+RWStructuredBuffer<uint> _Order, _Cursor, _BusyOut; StructuredBuffer<uint> _Busy;
+uint PlaceOf(float3 x) { return _Map[Block((int3)floor((x-_Origin)/_Dx)>>2)]; }
+[numthreads(64,1,1)] void Count(uint3 id:SV_DispatchThreadID) { if ((int)id.x >= _Count || _P[id.x].on < .5) return; InterlockedAdd(_Bin[PlaceOf(_P[id.x].x)*4], 1); }
+[numthreads(1,1,1)] void Order(uint3 g:SV_GroupID) { uint k = (g.x+1)*4, n = _Bin[k], at; if (n == 0) return; InterlockedAdd(_Cursor[0], n, at); _Bin[k+1] = at; _Bin[k+2] = 0; uint i = _BusyOut.IncrementCounter(); _BusyOut[i] = g.x+1; }
+[numthreads(64,1,1)] void Place(uint3 id:SV_DispatchThreadID) { if ((int)id.x >= _Count || _P[id.x].on < .5) return; uint s = PlaceOf(_P[id.x].x); if (s == 0) return; uint i; InterlockedAdd(_Bin[s*4+2], 1, i); i += _Bin[s*4+1]; _Order[i] = id.x; _Q[i] = _P[id.x]; }
+
+// One group handles the drops of one block. It copies the cells around the block to fast memory, moves the drops, adds up what they give back, and writes every sum once.
+// This replaces 108 additions per drop in slow shared memory. A drop that has left the copied cells since the last grouping goes the slow way.
+#define W 9
+#define WW 729
+groupshared float4 gV[WW]; groupshared int gM[WW*4]; groupshared int gS[WW*2]; groupshared uint gMap[27];
+int Near(int3 c) { return c.x+W*(c.y+W*c.z); }
+int3 Far(uint i) { return int3(i%W, (i/W)%W, i/(W*W)); }
+// Smooth random number between -1 and 1 along x.
+float Wave(float x, uint n) { float k = floor(x), f = x-k; uint h = (uint)((int)k+100000)*7u+n*7919u; return lerp(Hash(h),Hash(h+7u),f*f*(3-2*f))*2-1; }
+// A stream straight out of a pipe is as even as a glass rod. Pushed sideways and to and fro where it comes out, it gets lumps, spreads and tears by itself on the way down.
+float3 Shake(Tap t, float3 side) {
+    float3 a = normalize(cross(t.dir, abs(t.dir.y) > .9 ? float3(1,0,0) : float3(0,1,0))), b = cross(t.dir, a); uint n = (dot(side,a) > 0 ? 1 : 0)+(dot(side,b) > 0 ? 2 : 0);   // every quarter of the stream has a will of its own
+    float w = _Clock*t.speed/(t.radius*3); float3 apart = side/t.radius;   // mostly thicker and thinner by turns, and apart: all of it to one side would only make it wriggle like a worm
+    return t.breakup*t.speed*(a*(Wave(w*.5,20)*.012+Wave(w*2.5,n)*.075)+b*(Wave(w*.5,21)*.012+Wave(w*2.5,n+4)*.075)+apart*max(0,Wave(w*.8,23))*.10+t.dir*(Wave(w*1.1,22)*.13+Wave(w*2.5,n+8)*.13)); }
+bool TakeFrom(inout P p, int3 low) {
+    Tap tap = Of(p); if (p.rho < 0) { p.rho += tap.speed*_Dt; p.x += tap.vel*_Dt; if (p.rho < 0) return false; p.x += tap.dir*p.rho; p.rho = 1; return true; }
+    float3 q0 = p.x-tap.at; float back = -dot(q0,tap.dir); float3 side = q0+tap.dir*back;
+    if (tap.speed > 0 && back > 0 && back < 6*_Gap+tap.speed/30 && dot(side,side) < tap.radius*tap.radius*1.7) { p.v = tap.dir*tap.speed+tap.vel; if (tap.breakup > 0) p.v += Shake(tap, side); p.x += p.v*_Dt; p.c0 = p.c1 = p.c2 = 0; p.bd = 1; p.bo = 0; p.rho = 1; return true; }   // still inside the tap
+    int3 b; float3 f, w[3]; Weights(p.x, b, f, w); float3 v = 0, c0 = 0, c1 = 0, c2 = 0; float rho = 0; int3 o = b-low; bool close = all(o >= 0) && all(o <= W-3);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) for (int l = 0; l < 3; l++) {
+        float q = w[i].x*w[j].y*w[l].z; float3 d = (float3(i,j,l)-f)*_Dx; float4 g; if (close) g = gV[Near(o+int3(i,j,l))]; else g = _V[Id(b+int3(i,j,l))]; float3 u = g.xyz*q; v += u; rho += q*g.w; c0 += u.x*d; c1 += u.y*d; c2 += u.z*d;
+    }
+    float s = 4/(_Dx*_Dx); c0 *= s; c1 *= s; c2 *= s; { float turn = sqrt(dot(c0,c0)+dot(c1,c1)+dot(c2,c2))*_Dt; if (turn > .25) { float k = .25/turn; c0 *= k; c1 *= k; c2 *= k; } } p.v = v; p.c0 = c0; p.c1 = c1; p.c2 = c2; p.rho = rho/8; p.x += v*_Dt;
+    // stretch follows the flow, then relaxes
+    float3x3 F = float3x3(float3(1,0,0)+_Dt*c0, float3(0,1,0)+_Dt*c1, float3(0,0,1)+_Dt*c2), B = float3x3(p.bd.x,p.bo.x,p.bo.z, p.bo.x,p.bd.y,p.bo.y, p.bo.z,p.bo.y,p.bd.z); B = mul(mul(F,B),transpose(F));
+    float e = exp(-_Dt/tap.tau), big = min(1, 8/max(B[0][0]+B[1][1]+B[2][2], 1e-4)); B *= big; p.bd = 1+(float3(B[0][0],B[1][1],B[2][2])-1)*e; p.bo = float3(B[0][1],B[1][2],B[2][0])*e;
+    // A wall thinner than a cell is invisible to the grid, so every drop is also pushed out by itself, to the side it came from. The nearest side could be the far one.
+    float3 from = p.x-v*_Dt;
+    uint near = close ? gNear : (_ShapeCount < 32 ? (1u<<_ShapeCount)-1 : 0xffffffff), holes = near&(uint)_Holes;
+    for (uint left = near&~holes; left; left &= left-1) {
+        Shape s = _Shapes[firstbitlow(left)]; float3 n, vel, m, no; float dist = Wall(s, holes, p.x, n, vel); if (dist > length(v)*_Dt) continue;
+        if (dist >= 0) { if (Wall(s, holes, (from+p.x)*.5, n, vel) >= 0) continue; }   // right through the wall in one step
+        float was = Wall(s, holes, from, m, no); if (was > -.0003 && was < 1) { n = m; dist = min(was,0)+min(dot(m,p.x-from)+max(was,0),0); }
+        p.x -= n*dist; float into = dot(p.v-vel,n); if (into < 0) p.v -= n*into; { p.c0 *= _Calm; p.c1 *= _Calm; p.c2 *= _Calm; }
+        dist = Wall(s, holes, p.x, n, no); if (dist < 0) p.x -= n*dist;
+    }
+    if (_MeshOn) { uint t = Beside(p.x); if (t != 0xffffffff) { float3 n, vel; float dist = Meet(t, p.x, n, vel); if (dist < 0) { p.x -= n*dist; float into = dot(p.v-vel,n); if (into < 0) p.v -= n*into; p.c0 *= _Calm; p.c1 *= _Calm; p.c2 *= _Calm; } } }
+    p.x.y = max(p.x.y, _Floor+.0005);
+    if (any(p.x < _Origin+2.5*_Dx) || any(p.x > _Origin+((float3)_N-3.5)*_Dx)) p.on = 0;   // left the working space
+    return p.on > .5;
+}
+void GiveTo(P p, int3 low) {
+    int3 b; float3 f, w[3]; Weights(p.x, b, f, w); int3 o = b-low; bool close = all(o >= 0) && all(o <= W-3);
+    Tap tap = Of(p); float thin = saturate(2-tap.g*tap.tau/.002), c = lerp(_Sound, min(_Sound,1.8), thin);   // liquid as thin as water has nothing to calm it, and pressed back hard it leaps out of a full glass by itself
+    float over = p.rho-1, press = max(min(c*c*over+(_Sound*_Sound-c*c)*max(0,over-.22),_Sound*_Sound*.6), -_Cohesion*saturate(p.rho*2-1));   // crowded by a deep column above it, thin liquid pushes back as hard as the others, or a tank never fills
+    press += .6*thin*c*_Dx*max(0,-(p.c0.x+p.c1.y+p.c2.z))*saturate(p.rho*2-1);
+    float low3 = lerp(Least(p.bd,p.bo), (p.bd.x+p.bd.y+p.bd.z)/3, smoothstep(.35,.85,p.rho));   // a thin strand only pulls, so it holds together; a thick lump keeps its volume
+    // Crowding, spin and stretching are limited, or drops squeezed into a corner are shot out.
+    float3 sd = tap.g*(p.bd-low3)-press, so = tap.g*p.bo; float k = -_Dt*4/(_Dx*_Dx);
+    float3 a0 = p.c0+k*float3(sd.x,so.x,so.z), a1 = p.c1+k*float3(so.x,sd.y,so.y), a2 = p.c2+k*float3(so.z,so.y,sd.z);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) for (int l = 0; l < 3; l++) {
+        float q = w[i].x*w[j].y*w[l].z; float3 d = (float3(i,j,l)-f)*_Dx, m = q*(p.v+float3(dot(a0,d),dot(a1,d),dot(a2,d))); int4 add = (int4)(float4(m,q)*FIX);
+        if (close) { int c = Near(o+int3(i,j,l)); InterlockedAdd(gM[c*4], add.x); InterlockedAdd(gM[c*4+1], add.y); InterlockedAdd(gM[c*4+2], add.z); InterlockedAdd(gM[c*4+3], add.w); if (_Mixed) { InterlockedAdd(gS[c*2], (int)(q*tap.stick*FIX)); InterlockedAdd(gS[c*2+1], (int)(q*tap.drag*FIX)); } }
+        else { int c = Id(b+int3(i,j,l)); InterlockedAdd(_M[c*4], add.x); InterlockedAdd(_M[c*4+1], add.y); InterlockedAdd(_M[c*4+2], add.z); InterlockedAdd(_M[c*4+3], add.w); if (_Mixed) { InterlockedAdd(_S[c*2], (int)(q*tap.stick*FIX)); InterlockedAdd(_S[c*2+1], (int)(q*tap.drag*FIX)); } }
+    }
+}
+int Known(int3 c) { int3 b = c>>2, l = c&3; return gMap[b.x+3*(b.y+3*b.z)]*64+l.x+4*(l.y+4*l.z); }   // c counted from the block before this one
+#define TEAM 128   // more hands for a full block, which the others would have to wait for
+void Work(uint3 g, uint t) {
+    uint s = _Busy[g.x]; int3 corner = Corner(_Live[s-1]), low = corner-2; uint n = _Bin[s*4], at = _Bin[s*4+1], i;
+    if (t == 0) gNear = Around(_Origin+((float3)corner+1.5)*_Dx, 8*_Dx);
+    if (t < 27) { int3 b = corner/4+int3(t%3,(t/3)%3,t/9)-1; gMap[t] = all(b >= 0) && all(b < _N/4) ? _Map[Block(b)] : 0; }
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < WW; i += TEAM) {
+#ifdef TAKE
+        gV[i] = _V[Known(Far(i)+2)];
+#endif
+#ifdef GIVE
+        gM[i*4] = 0; gM[i*4+1] = 0; gM[i*4+2] = 0; gM[i*4+3] = 0; gS[i*2] = 0; gS[i*2+1] = 0;
+#endif
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < n; i += TEAM) {
+        P p = _Q[at+i];
+#if defined(TAKE) && !defined(GIVE)
+        if (p.on < .5) _P[_Order[at+i]].on = 0;   // left the working space during this frame
+#endif
+        if (p.on < .5) continue;
+#ifndef TAKE
+        if (p.rho < 0) continue;   // still waiting
+#endif
+#ifdef TAKE
+        bool there = TakeFrom(p, low);
+#ifdef GIVE
+        _Q[at+i] = p;
+#else
+        _P[_Order[at+i]] = p;   // the last step of the frame puts them back
+#endif
+        if (!there) continue;
+#endif
+#ifdef GIVE
+        GiveTo(p, low);
+#endif
+    }
+#ifdef GIVE
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < WW; i += TEAM) { if (gM[i*4+3] == 0) continue; int c = Known(Far(i)+2); InterlockedAdd(_M[c*4], gM[i*4]); InterlockedAdd(_M[c*4+1], gM[i*4+1]); InterlockedAdd(_M[c*4+2], gM[i*4+2]); InterlockedAdd(_M[c*4+3], gM[i*4+3]); if (_Mixed) { InterlockedAdd(_S[c*2], gS[i*2]); InterlockedAdd(_S[c*2+1], gS[i*2+1]); } }
+#endif
+}
+[numthreads(TEAM,1,1)] void Give(uint3 g:SV_GroupID, uint t:SV_GroupIndex) { Work(g,t); }
+[numthreads(TEAM,1,1)] void Take(uint3 g:SV_GroupID, uint t:SV_GroupIndex) { Work(g,t); }
+[numthreads(TEAM,1,1)] void Move(uint3 g:SV_GroupID, uint t:SV_GroupIndex) { Work(g,t); }
+// Every block becomes a 5x5x5 brick: its own cells plus the first ones of the next blocks, so the graphics card can blend inside one brick.
+// x = the shape itself, left alone: evening it out would eat strands and single drops. y = evened out over 5 cells each way, for the direction of the surface:
+// the drops never lie quite evenly, which shows as crumpled light on a puddle. One direction after the other needs far fewer looks than all at once.
+groupshared float gA[WW], gB[WW];
+static const float Bell[5] = { 0.16530,0.63763,1.00000,0.63763,0.16530 };   // exp(-.45 d*d)
+[numthreads(64,1,1)] void Field(uint3 g:SV_GroupID, uint t:SV_GroupIndex) {
+    int3 corner = Corner(_Live[g.x]); uint s = g.x+1, i; int d; const float even = 0.383751;
+    if (t < 27) { int3 b = corner/4+int3(t%3,(t/3)%3,t/9)-1; gMap[t] = all(b >= 0) && all(b < _N/4) ? _Map[Block(b)] : 0; }
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < WW; i += 64) { int k = Known(Far(i)+2); gA[i] = k < 64 ? 0 : _M[k*4+3]/FIX; }
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < WW; i += 64) { int3 c = Far(i); if (c.x < 2 || c.x > 6) continue; float v = 0; for (d = -2; d <= 2; d++) v += gA[i+d]*Bell[d+2]; gB[i] = v*even; }
+    GroupMemoryBarrierWithGroupSync();
+    // The shape is still needed, so it is written before its place is used again.
+    for (i = t; i < 125; i += 64) { int3 c = int3(i%5,(i/5)%5,i/25)+2; gM[i] = asint(gA[Near(c)]); }
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < WW; i += 64) { int3 c = Far(i); if (any(c.xy < 2) || any(c.xy > 6)) continue; float v = 0; for (d = -2; d <= 2; d++) v += gB[i+d*W]*Bell[d+2]; gA[i] = v*even; }
+    GroupMemoryBarrierWithGroupSync();
+    for (i = t; i < 125; i += 64) { int3 c = int3(i%5,(i/5)%5,i/25)+2; float v = 0; for (d = -2; d <= 2; d++) v += gA[Near(c)+d*W*W]*Bell[d+2]; _FieldOut[uint3(s%64, (s/64)%64, s/4096)*5+c-2] = float2(asfloat(gM[i]), v*even); }
+}
+// ---- splash ----
+// Fine drops only for the eye, thrown up where liquid hits something: they do not come back into the liquid. x, seconds left, v, number of the tap + random part.
+struct Fleck { float3 x; float left; float3 v; float tap; };
+RWStructuredBuffer<Fleck> _Flecks; RWStructuredBuffer<uint> _FleckAt; float4 _Splash[2]; int _MaxFlecks;
+[numthreads(64,1,1)] void Throw(uint3 id:SV_DispatchThreadID) {
+    if ((int)id.x >= _Count) return; P p = _P[id.x]; if (p.on < .5) return; int k = (int)(p.on-.5); float much = _Splash[k/4][k%4]; if (much <= 0) return;
+    if (dot(p.x-_Taps[k].at,_Taps[k].dir) < 0) return;
+    // Hitting something, the speed changes within a few millimetres. In a free fall it hardly does.
+    float hit = sqrt(dot(p.c0,p.c0)+dot(p.c1,p.c1)+dot(p.c2,p.c2))*_Dx; uint h = (uint)(_Seed+(int)id.x)*13u+(uint)(_Clock*60)*7331u;
+    float share = _Dx/.0056; share *= share*share;   // bigger drops stand for more water
+    if (Hash(h) > much*much*.28*share*saturate((hit-.35)/1.1)) return;
+    Fleck f; float3 a = float3(Hash(h+1u),Hash(h+2u),Hash(h+3u))*2-1; f.x = p.x+a*_Dx*.5; f.tap = k+Hash(h+5u)*.98;
+    f.v = p.v*.25+normalize(a+float3(0,1.1,0))*min(hit*1.1,2.2)*(.6+.8*much)*(.35+.65*Hash(h+6u)); f.left = (.18+.3*Hash(h+7u))*(.75+.5*much);
+    uint at; InterlockedAdd(_FleckAt[0], 1, at); _Flecks[at%(uint)_MaxFlecks] = f; }
+// In small steps, or they would jump through a hand. Gone when they hit something.
+[numthreads(64,1,1)] void Fly(uint3 id:SV_DispatchThreadID) {
+    Fleck f = _Flecks[id.x]; if (f.left <= 0) return; const float t = 1/240.0;
+    for (int i = 0; i < 4 && f.left > 0; i++) {
+        f.left -= t; f.v.y -= 9.81*t; f.v *= .99875; f.x += f.v*t; if (f.x.y < _Floor+.001) f.left = 0;
+        float3 n, vel; for (int j = 0; j < _ShapeCount; j++) if (_Shapes[j].kind < 5 && Wall(_Shapes[j], (uint)_Holes, f.x, n, vel) < 0 && dot(f.v-vel,n) < 0) f.left = 0;
+        if (_MeshOn && all(f.x > _Origin) && all(f.x < _Origin+(float3)_N*_Dx)) { uint m = Beside(f.x); if (m != 0xffffffff && Meet(m, f.x, n, vel) < 0 && dot(f.v-vel,n) < 0) f.left = 0; }
+    }
+    _Flecks[id.x] = f; }
+// How many drops are still moving, to know when all has come to rest.
+[numthreads(64,1,1)] void Restless(uint3 id:SV_DispatchThreadID) { P p = _P[id.x]; if ((int)id.x < _Count && p.on > .5) { InterlockedAdd(_Cursor[0], 1); if (dot(p.v,p.v) > 1e-6) InterlockedAdd(_Cursor[1], 1); } }
+// The part of the screen the liquid takes up, and the part of the shadow picture, so that nothing is worked out for the rest. In 1/4096 of the picture: left, bottom, right, top.
+RWStructuredBuffer<int> _EdgeOut; float4x4 _SeeView, _LightView; float4 _See; float _LightBox;   // _See.xy = tan of half the view angle, z = 1 for a flat view
+[numthreads(1,1,1)] void NoEdges(uint3 id:SV_DispatchThreadID) { for (int i = 0; i < 8; i++) _EdgeOut[i] = i%4 < 2 ? 4096 : 0; }
+[numthreads(1,1,1)] void Edges(uint3 g:SV_GroupID) {
+    float3 a = _Origin+((float3)Corner(_Live[g.x])-2)*_Dx; float2 lo = 1, hi = 0, llo = 1, lhi = 0;
+    for (int i = 0; i < 8; i++) {
+        float3 w = a+float3(i&1,(i>>1)&1,i>>2)*8*_Dx, e = mul(_SeeView,float4(w,1)).xyz; float2 u;
+        if (_See.z < .5 && -e.z < .02) { lo = 0; hi = 1; } else { u = e.xy/(_See.xy*(_See.z > .5 ? 1 : -e.z))*.5+.5; lo = min(lo,u); hi = max(hi,u); }
+        u = mul(_LightView,float4(w,1)).xy/_LightBox*.5+.5; llo = min(llo,u); lhi = max(lhi,u);
+    }
+    if (all(hi > 0) && all(lo < 1)) { int4 e = (int4)(saturate(float4(lo,hi))*4096+float4(-1,-1,1,1)); InterlockedMin(_EdgeOut[0],e.x); InterlockedMin(_EdgeOut[1],e.y); InterlockedMax(_EdgeOut[2],e.z); InterlockedMax(_EdgeOut[3],e.w); }
+    int4 l = (int4)(saturate(float4(llo,lhi))*4096+float4(-1,-1,1,1)); InterlockedMin(_EdgeOut[4],l.x); InterlockedMin(_EdgeOut[5],l.y); InterlockedMax(_EdgeOut[6],l.z); InterlockedMax(_EdgeOut[7],l.w);
+}

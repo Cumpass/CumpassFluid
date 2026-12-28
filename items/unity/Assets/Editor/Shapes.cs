@@ -1,0 +1,37 @@
+using System; using System.IO; using System.Linq; using System.Collections.Generic; using UnityEngine; using UnityEditor; using Obj = UnityEngine.Object; using V = UnityEngine.Vector3;
+public static class Shapes {
+    static readonly string[] Names = {"cube", "sphere", "cylinder", "hoop", "bowl", "hole", "holecube", "holesphere"};
+    static void Quad(List<V> p, List<int> t, V a, V b, V c, V d) { int i = p.Count; p.AddRange(new[]{a,b,c,d}); t.AddRange(new[]{i,i+1,i+2,i,i+2,i+3}); }
+    // Same size, centre and direction as Models > Cube, Sphere, Cylinder (General) in the game: 10 cm, centred, cylinder standing along Y.
+    // The hoop is Models > hoop: a flat ring with square edges, 20 cm across, a hole of 16 cm, 2 cm high. The bowl is the lower half of a ball of 10 cm with a wall of 6 mm, its origin is the middle of the opening. The hole is a cylinder in another colour. CumpassFluid has the same shapes as formulas: change both together.
+    static Mesh Shape(string file) {
+        string name = file == "holecube" ? "cube" : file == "holesphere" ? "sphere" : file; var e = new List<Vector2>(); Action<float,float,float,float> edge = (a, b, c, d) => e.AddRange(new[]{new Vector2(.5f,a),new Vector2(.5f,b),new Vector2(.5f,c),new Vector2(.5f,d)});   // for the lines: an edge of the shape is where one of the two is 0 or 1
+        var p = new List<V>(); var t = new List<int>(); Func<V, V> normal = null; const float r = .05f; const int n = 64;
+        if (name == "cube") foreach (V f in new[]{V.right,V.left,V.up,V.down,V.forward,V.back}) { V u = f.y != 0 ? V.right : V.up, w = V.Cross(f, u); Quad(p, t, (f-u-w)*r, (f+u-w)*r, (f+u+w)*r, (f-u+w)*r); e.AddRange(new[]{Vector2.zero,Vector2.right,Vector2.one,Vector2.up}); }
+        if (name == "sphere") { Func<int,int,V> at = (i, j) => { float a = i*Mathf.PI*2/48, b = (j/24f-.5f)*Mathf.PI; return new V(Mathf.Cos(b)*Mathf.Cos(a), Mathf.Sin(b), Mathf.Cos(b)*Mathf.Sin(a))*r; }; for (int i = 0; i < 48; i++) for (int j = 0; j < 24; j++) Quad(p, t, at(i,j), at(i,j+1), at(i+1,j+1), at(i+1,j)); normal = v => v.normalized; }
+        if (name == "cylinder" || name == "hole") { Func<int,float,V> at = (i, y) => new V(Mathf.Cos(i*Mathf.PI*2/n)*r, y, Mathf.Sin(i*Mathf.PI*2/n)*r);
+            for (int i = 0; i < n; i++) { Quad(p, t, at(i,-r), at(i+1,-r), at(i+1,r), at(i,r)); edge(0,0,1,1); foreach (float q in new[]{.5f,0,0,.5f,0,0}) e.Add(new Vector2(.5f,q)); int k = p.Count; p.AddRange(new[]{V.down*r, at(i+1,-r), at(i,-r), V.up*r, at(i,r), at(i+1,r)}); t.AddRange(new[]{k,k+1,k+2,k+3,k+4,k+5}); } }
+        if (name == "hoop") { const float R = .09f, q = .01f; Func<int,int,V> at = (i, j) => { float a = i*Mathf.PI*2/n, b = R+((j+1)%4 < 2 ? q : -q); return new V(Mathf.Cos(a)*b, j%4 < 2 ? q : -q, Mathf.Sin(a)*b); }; for (int i = 0; i < n; i++) for (int j = 0; j < 4; j++) { Quad(p, t, at(i,j), at(i,j+1), at(i+1,j+1), at(i+1,j)); edge(0,1,1,0); } normal = v => (v-new V(v.x,0,v.z).normalized*R).normalized; }
+        if (name == "bowl") { Func<int,int,float,V> at = (i, j, q) => { float a = i*Mathf.PI*2/n, b = -j/16f*Mathf.PI/2; return new V(Mathf.Cos(b)*Mathf.Cos(a), Mathf.Sin(b), Mathf.Cos(b)*Mathf.Sin(a))*q; }; const float s = .044f;
+            for (int i = 0; i < n; i++) { for (int j = 0; j < 16; j++) { Quad(p, t, at(i,j,r), at(i,j+1,r), at(i+1,j+1,r), at(i+1,j,r)); Quad(p, t, at(i,j,s), at(i,j+1,s), at(i+1,j+1,s), at(i+1,j,s)); for (int k = 0; k < 2; k++) edge(j/32f,(j+1)/32f,(j+1)/32f,j/32f); } Quad(p, t, at(i,0,s), at(i,0,r), at(i+1,0,r), at(i+1,0,s)); edge(0,1,1,0); }
+            normal = v => v.y > -1e-6f && v.magnitude > .0445f && v.magnitude < .0495f ? V.up : v.normalized*(v.magnitude < .047f ? -1 : 1); }
+        var N = new V[p.Count];
+        for (int i = 0; i < t.Count; i += 3) { V c = V.Cross(p[t[i+1]]-p[t[i]], p[t[i+2]]-p[t[i]]); V mid = (p[t[i]]+p[t[i+1]]+p[t[i+2]])/3; if (V.Dot(c, name == "hoop" || name == "bowl" ? normal(mid) : mid) < 0) { int x = t[i+1]; t[i+1] = t[i+2]; t[i+2] = x; c = -c; } for (int j = 0; j < 3; j++) if (c.sqrMagnitude > 1e-14f) N[t[i+j]] = normal != null && name != "hoop" && !(name == "bowl" && mid.y > -1e-6f) ? normal(p[t[i+j]]) : c.normalized; }
+        var m = new Mesh(); m.vertices = p.ToArray(); m.normals = N; while (e.Count < p.Count) e.Add(Vector2.one*.5f); m.uv = e.ToArray(); m.triangles = t.ToArray(); m.RecalculateBounds(); m.name = "fluid_"+file; AssetDatabase.CreateAsset(m, "Assets/"+m.name+".asset"); return m;
+    }
+    static void Part(GameObject root, string name, Mesh mesh, Material mat, bool on) { var o = new GameObject(name); o.layer = 10; o.transform.SetParent(root.transform, false); o.AddComponent<MeshFilter>().sharedMesh = mesh; var r = o.AddComponent<MeshRenderer>(); r.sharedMaterial = mat; r.receiveShadows = false; r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off; r.enabled = on; }
+    static Material Mat(string s) { var m = new Material(AssetDatabase.LoadAssetAtPath<Shader>("Assets/"+s+".shader")); AssetDatabase.CreateAsset(m, "Assets/CP_"+s+".mat"); return m; }
+    public static void Build() {
+        Material guide = Mat("FluidShape"); Material hole = new Material(guide.shader); hole.SetColor("_Color", new Color(.15f,.75f,1)); hole.SetFloat("_Whole", 1); AssetDatabase.CreateAsset(hole, "Assets/CP_FluidHole.mat"); var paths = new List<string>();
+        foreach (string n in Names) { var root = new GameObject("cp_fluid_"+n); root.layer = 10; var mesh = Shape(n); Part(root, "FluidShape_"+n, mesh, n.StartsWith("hole") ? hole : guide, true);   // the plugin finds the shape by this name
+            string p = "Assets/"+root.name+".prefab"; PrefabUtility.CreatePrefab(p, root); paths.Add(p); Obj.DestroyImmediate(root); }
+        AssetDatabase.SaveAssets();
+        if (!BuildPipeline.BuildAssetBundles("../Bundle", new[]{new AssetBundleBuild { assetBundleName = "fluid_shapes.unity3d", assetNames = paths.ToArray() }}, BuildAssetBundleOptions.ChunkBasedCompression | BuildAssetBundleOptions.ForceRebuildAssetBundle, BuildTarget.StandaloneWindows64)) throw new Exception("Bundle build failed");
+        var ab = AssetBundle.LoadFromFile(Path.GetFullPath("../Bundle/fluid_shapes.unity3d"));
+        foreach (string n in Names) { var o = (GameObject)Obj.Instantiate(ab.LoadAsset<GameObject>("cp_fluid_"+n)); foreach (var r in o.GetComponentsInChildren<MeshRenderer>()) { if (!r.sharedMaterial.shader.isSupported) throw new Exception("Unsupported shader"); }
+            var b = o.GetComponentInChildren<MeshFilter>().sharedMesh.bounds; Debug.Log("CHECK "+n+" size "+(b.size*1000).ToString("F1")+" from "+(b.min*1000).ToString("F1"));
+            var c = new GameObject("c").AddComponent<Camera>(); c.orthographic = true; c.orthographicSize = Mathf.Max(.1f, b.size.x*1.1f/2); c.aspect = 1; c.nearClipPlane = .01f; c.clearFlags = CameraClearFlags.SolidColor; c.backgroundColor = new Color(.13f,.14f,.17f); c.transform.rotation = Quaternion.Euler(22,140,0); c.transform.position = b.center-c.transform.forward*2;
+            var q = new RenderTexture(900,900,24); q.antiAliasing = 4; c.targetTexture = q; c.Render(); RenderTexture.active = q; var s = new Texture2D(900,900,TextureFormat.RGB24,false); s.ReadPixels(new Rect(0,0,900,900),0,0); File.WriteAllBytes("../Preview/"+n+".png", s.EncodeToPNG()); Obj.DestroyImmediate(c.gameObject); Obj.DestroyImmediate(o); }
+        ab.Unload(true); Debug.Log("SHAPES VERIFIED");
+    }
+}

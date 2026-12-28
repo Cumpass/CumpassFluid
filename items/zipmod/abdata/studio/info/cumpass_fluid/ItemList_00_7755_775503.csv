@@ -1,0 +1,9 @@
+ID,Group Number,Category Number,Name,Manifest,Bundle Path,File Name,Child Attachment Transform,Animation,Color 1,Pattern 1,Color 2,Pattern 2,Color 3,Pattern 3,Scaling,Emission
+15,7755,775503,Fluid Cube,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_cube,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE
+16,7755,775503,Fluid Sphere,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_sphere,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE
+17,7755,775503,Fluid Cylinder,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_cylinder,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE
+18,7755,775503,Fluid Hoop,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_hoop,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE
+19,7755,775503,Fluid Bowl,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_bowl,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE
+20,7755,775503,Hole Cylinder,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_hole,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE
+21,7755,775503,Hole Cube,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_holecube,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE
+22,7755,775503,Hole Sphere,,studio/cumpass_fluid/fluid_shapes.unity3d,cp_fluid_holesphere,,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,TRUE,FALSE

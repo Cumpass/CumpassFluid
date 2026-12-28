@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest schema-ver="1">
+  <guid>cumpass.fluid.items</guid>
+  <name>CUMPASS Fluid Shapes</name>
+  <version>0.2.0</version>
+  <author>CUMPASS</author>
+  <description>Collision shapes for the Cumpass Fluid plugin</description>
+  <website></website>
+</manifest>

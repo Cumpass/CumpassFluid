@@ -23,7 +23,7 @@ namespace CumpassFluid
     public class CumpassFluidPlugin : BaseUnityPlugin
     {
         public const string GUID = "cumpass.fluid";
-        public const string Version = "1.0.0";
+        public const string Version = "1.0.1";
 
         private class Preset
         {
@@ -196,13 +196,16 @@ namespace CumpassFluid
 
         // ---- saving ----
 
+        // What the open scene brought along while the fluid could not be loaded. It is saved again as it was, or the scene would lose it.
+        private PluginData _kept;
+
         // The taps, whether they flow and all settings go into the scene file. The liquid itself starts over.
         private class SceneData : SceneCustomFunctionController
         {
             protected override void OnSceneSave()
             {
                 CumpassFluidPlugin p = _me;
-                if (p._liquid == null || !p.AnyTap) { SetExtendedData(null); return; }
+                if (p._liquid == null || !p.AnyTap) { SetExtendedData(p._kept); return; }
                 var d = new PluginData { version = 2 };
                 int n = 0;
                 for (int i = 0; i < Liquid.MaxTaps; i++)
@@ -227,7 +230,7 @@ namespace CumpassFluid
                 CumpassFluidPlugin p = _me;
                 // A scene added to the open one brings its taps along, but leaves floor, drop size and maximum alone when taps are already there.
                 bool add = operation == SceneOperationKind.Import && p.AnyTap;
-                if (operation != SceneOperationKind.Import) p.Fresh();
+                if (operation != SceneOperationKind.Import) { p.Fresh(); p._kept = null; }
                 p._nextList = 0;
                 PluginData d = operation == SceneOperationKind.Clear ? null : GetExtendedData();
                 if (d == null) return;
@@ -241,7 +244,8 @@ namespace CumpassFluid
                 {
                     object tap, flow, settings, name, rope;
                     ObjectCtrlInfo o;
-                    if (!d.data.TryGetValue("tap" + i, out tap) || !loaded.TryGetValue(Whole(tap, -1), out o) || o == null || !p.Load()) continue;
+                    if (!d.data.TryGetValue("tap" + i, out tap) || !loaded.TryGetValue(Whole(tap, -1), out o) || o == null) continue;
+                    if (!p.Load()) { if (operation == SceneOperationKind.Load) p._kept = d; break; }
                     if (!p.AddTap(o, d.data.TryGetValue("rope" + i, out rope) && rope is bool && (bool)rope)) break;
                     Settings.Read(p._liquid, p.T, p._defaults, add);
                     if (d.data.TryGetValue("settings" + i, out settings) && settings is string) Settings.Read(p._liquid, p.T, (string)settings, add);

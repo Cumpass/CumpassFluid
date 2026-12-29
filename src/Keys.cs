@@ -1,4 +1,7 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
 using KKAPI.Utilities;
 using Studio;
 using UnityEngine;
@@ -11,6 +14,8 @@ namespace CumpassFluid
         private const string Owner = "Cumpass Fluid", ClearId = "clear";
         private static float _was;
         private static int _frame = -9;
+        private static bool _broken;
+        private static IEnumerable _rows;   // no type of Timeline out here, or this class could not be loaded without Timeline
 
         private static Func<ObjectCtrlInfo, string> _nameOf;
 
@@ -50,7 +55,7 @@ namespace CumpassFluid
             Part("glow", "Glow", both, t => t.Glow, (t, v) => t.Glow = v);
             Part("shadow", "Shadow", fluid, t => t.Shadow, (t, v) => t.Shadow = v);
             Switch("ropeShadow", "Shadow", rope, t => t.Shadow > 0, (t, v) => t.Shadow = v ? t.Shadow > 0 ? t.Shadow : 1 : 0);
-            TimelineCompatibility.AddInterpolableModelDynamic<bool, object>(Owner, ClearId, "Clear All", (o, p, left, right, f) => { if (Passed()) clear(); }, null, o => any(), (o, p) => true, useOciInHash: false);
+            TimelineCompatibility.AddInterpolableModelDynamic<bool, object>(Owner, ClearId, "Clear All", (o, p, left, right, f) => ClearIfPassed(clear), null, o => any(), (o, p) => true, useOciInHash: false);
         }
 
         private static void Switch(string id, string name, Func<ObjectCtrlInfo, Liquid.Tap> tapOf, Func<Liquid.Tap, bool> get, Action<Liquid.Tap, bool> set)
@@ -81,6 +86,27 @@ namespace CumpassFluid
             TimelineCompatibility.AddInterpolableModelDynamic<V, object>(Owner, id, name, (o, p, left, right, f) => { Liquid.Tap t = tapOf(o); if (t != null) set(t, between(left, right, f)); }, null, o => tapOf(o) != null, (o, p) => { Liquid.Tap t = tapOf(o); return t == null ? default(V) : get(t); }, getFinalName: (n, o, p) => o == null ? n : _nameOf(o) + " " + n);
         }
 
+        // An error in here would also keep Timeline from stopping, so after one only this key rests.
+        private static void ClearIfPassed(Action clear)
+        {
+            if (_broken) return;
+            try { if (Passed()) clear(); }
+            catch (Exception e)
+            {
+                _broken = true;
+                BepInEx.Logging.Logger.CreateLogSource(Owner).LogError("Clear All does not work with this version of Timeline. " + e);
+            }
+        }
+
+        // The list Timeline keeps its rows in. It is private, but the same in every version from 1.1.2 to 1.6. The public GetAllInterpolables came only with 1.2.0.
+        private static IEnumerable Rows()
+        {
+            const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance;
+            Type timeline = typeof(Timeline.Timeline);
+            object self = timeline.GetField("_self", hidden).GetValue(null);
+            return ((Dictionary<int, Timeline.Interpolable>)timeline.GetField("_interpolables", hidden).GetValue(self)).Values;
+        }
+
         // Has playing gone past a clearing key since the last picture? The values handed over are the same before and after a single key, so its time has to be looked up.
         private static bool Passed()
         {
@@ -89,8 +115,9 @@ namespace CumpassFluid
             if (now < was) was = 0;
             _was = now;
             _frame = Time.frameCount;
-            foreach (Timeline.Interpolable i in Timeline.Timeline.GetAllInterpolables(true))
-                if (i.owner == Owner && i.id == ClearId)
+            if (_rows == null) _rows = Rows();
+            foreach (Timeline.Interpolable i in _rows)
+                if (i.enabled && i.owner == Owner && i.id == ClearId)
                     foreach (float key in i.keyframes.Keys)
                         if (key <= now && (key > was || fresh && key == was)) return true;
             return false;

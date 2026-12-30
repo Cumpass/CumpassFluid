@@ -23,7 +23,7 @@ namespace CumpassFluid
     public class CumpassFluidPlugin : BaseUnityPlugin
     {
         public const string GUID = "cumpass.fluid";
-        public const string Version = "1.0.1";
+        public const string Version = "1.0.2";
 
         private class Preset
         {
@@ -537,6 +537,7 @@ namespace CumpassFluid
             GameObject map = _against > 2 && Studio.Map.Instance != null ? Studio.Map.Instance.mapRoot : null;
             if (map != null && !roots.ContainsKey(map.transform)) { roots[map.transform] = !_mapOff; order.Add(map.transform); }
             var all = new List<Renderer>();
+            var items = new HashSet<Renderer>();
             foreach (Transform root in order)
             {
                 if (!roots[root]) continue;
@@ -546,10 +547,12 @@ namespace CumpassFluid
                     // An object that hangs on another one is found with both, but belongs to the nearer.
                     Transform t = r.transform;
                     while (t != null && !roots.ContainsKey(t)) t = t.parent;
-                    if (t == root) all.Add(r);
+                    if (t != root) continue;
+                    all.Add(r);
+                    if ((map == null || root != map.transform) && root.GetComponent<ChaControl>() == null) items.Add(r);
                 }
             }
-            foreach (MeshCatch m in new[] { _meshes, _ropes.Meshes }) if (m != null) m.Use(all);
+            foreach (MeshCatch m in new[] { _meshes, _ropes.Meshes }) if (m != null) m.Use(all, items);
             // What the window says about it.
             var met = new HashSet<Transform>();
             foreach (Renderer r in all)

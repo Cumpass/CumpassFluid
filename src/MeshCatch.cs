@@ -16,6 +16,7 @@ namespace CumpassFluid
             public SkinnedMeshRenderer Skin;
             public MeshFilter Filter;
             public Transform At;
+            public bool Item;        // from the studio, not part of a character or the map
             public Transform[] Bones;
             public Mesh Mesh;
             public int Start, Count;
@@ -86,7 +87,7 @@ namespace CumpassFluid
         }
 
         // The objects that count from now on, the most important first. Hidden ones are left out later, so they may be in here.
-        public void Use(IEnumerable<Renderer> all)
+        public void Use(IEnumerable<Renderer> all, ICollection<Renderer> items = null)
         {
             Thing[] before = _list.ToArray();
             _list.Clear();
@@ -96,7 +97,7 @@ namespace CumpassFluid
                 if (r == null) continue;
                 Thing t;
                 if (_things.TryGetValue(r, out t)) { if (gone.Remove(r)) _list.Add(t); continue; }
-                t = new Thing { Shown = r, Skin = r as SkinnedMeshRenderer, Filter = r.GetComponent<MeshFilter>(), At = r.transform };
+                t = new Thing { Shown = r, Skin = r as SkinnedMeshRenderer, Filter = r.GetComponent<MeshFilter>(), At = r.transform, Item = items != null && items.Contains(r) };
                 if (t.Skin == null && t.Filter == null) continue;
                 if (t.Skin != null) t.Bones = t.Skin.bones;
                 _things[r] = t;
@@ -142,6 +143,74 @@ namespace CumpassFluid
             return h;
         }
 
+        // An accessory of a character: the game and MoreAccessories call it ca_slot and a number.
+        private static bool Worn(Transform t)
+        {
+            for (; t != null; t = t.parent) if (t.name.StartsWith("ca_slot")) return true;
+            return false;
+        }
+
+        private static int Top(int[] up, int i)
+        {
+            while (up[i] != i) i = up[i] = up[up[i]];
+            return i;
+        }
+
+        // Joins the corners of each triangle and counts what is not joined.
+        private static int Pieces(int[] up, int[] c)
+        {
+            for (int i = 0; i < c.Length; i += 3) { int a = Top(up, c[i]); up[Top(up, c[i + 1])] = a; up[Top(up, c[i + 2])] = a; }
+            int n = 0;
+            var seen = new bool[up.Length];
+            foreach (int i in c) { int a = Top(up, i); if (!seen[a]) { seen[a] = true; n++; } }
+            return n;
+        }
+
+        // Fur and body hair made of very many strands, each about a millimetre wide or less, more when it was made larger. That is no surface: a rope is dragged in between the strands,
+        // and they fill the lists so that the skin below is missing. Hair on the head, clothes and jewellery are wider or have fewer pieces.
+        private static bool Strands(Thing t)
+        {
+            const int least = 100;       // pieces
+            const float thin = 0.003f;   // m
+            Mesh m = t.Mesh;
+            if (t.Skin != null || !m.isReadable || m.vertexCount < least * 3) return false;   // no such hair with bones is known
+            Vector3[] v = m.vertices;
+            var tris = new List<int>();
+            for (int i = 0; i < m.subMeshCount; i++) if (m.GetTopology(i) == MeshTopology.Triangles) tris.AddRange(m.GetTriangles(i));
+            int[] c = tris.ToArray();
+            var up = new int[v.Length];
+            for (int i = 0; i < up.Length; i++) up[i] = i;
+            if (Pieces(up, c) < least) return false;
+            // Corners at the same place are one, or every seam would cut a piece in two. Slower, so only for what is in many pieces anyway.
+            var first = new Dictionary<Vector3, int>();
+            for (int i = 0; i < v.Length; i++)
+            {
+                int same;
+                if (first.TryGetValue(v[i], out same)) up[Top(up, i)] = Top(up, same);
+                else first[v[i]] = i;
+            }
+            if (Pieces(up, c) < least) return false;
+            Vector3 size = t.At.lossyScale;
+            for (int i = 0; i < v.Length; i++) v[i] = Vector3.Scale(v[i], size);
+            var area = new float[v.Length];
+            var low = new Vector3[v.Length];
+            var high = new Vector3[v.Length];
+            float all = 0, narrow = 0;
+            for (int i = 0; i < c.Length; i += 3)
+            {
+                Vector3 p = v[c[i]], q = v[c[i + 1]], r = v[c[i + 2]];
+                int k = Top(up, c[i]);
+                float now = Vector3.Cross(q - p, r - p).magnitude / 2;
+                if (low[k] == high[k] && area[k] == 0) low[k] = high[k] = p;
+                low[k] = Vector3.Min(low[k], Vector3.Min(p, Vector3.Min(q, r)));
+                high[k] = Vector3.Max(high[k], Vector3.Max(p, Vector3.Max(q, r)));
+                area[k] += now;
+                all += now;
+            }
+            for (int k = 0; k < area.Length; k++) if (area[k] < thin * (high[k] - low[k]).magnitude) narrow += area[k];
+            return all == 0 || narrow > all / 2;   // 0 = the maker hid it by a size of 0, but its triangles still take room
+        }
+
         private void CountParts()
         {
             var ask = new List<Thing>();
@@ -152,7 +221,7 @@ namespace CumpassFluid
                 bool joined = t.Shown.isPartOfStaticBatch;
                 t.Parts = new int[joined ? Mathf.Max(1, t.Shown.sharedMaterials.Length) : t.Mesh.subMeshCount];
                 if (joined) { ask.Add(t); n += t.Parts.Length; }
-                else for (int i = 0; i < t.Parts.Length; i++) t.Parts[i] = t.Mesh.GetTopology(i) == MeshTopology.Triangles ? (int)t.Mesh.GetIndexCount(i) / 3 : 0;
+                else if (!(t.Item || Worn(t.At)) || !Strands(t)) for (int i = 0; i < t.Parts.Length; i++) t.Parts[i] = t.Mesh.GetTopology(i) == MeshTopology.Triangles ? (int)t.Mesh.GetIndexCount(i) / 3 : 0;
             }
             // Parts of a map that were joined into one mesh: only drawing them tells how many triangles each has. Asked once.
             const int most = 4096;
